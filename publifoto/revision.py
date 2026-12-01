@@ -141,6 +141,9 @@ def clasificar(jugadores):
     ropas = {j.id: _ropa(j.ruta, j.puntos, j.marcas) for j in retratos if j.marcas}
     validas = [h for h in ropas.values() if h is not None]
     mediana = np.median(validas, 0) if len(validas) >= 5 else None
+    if mediana is not None and mediana.sum() <= 0:
+        # ropas tan distintas que la mediana sale vacía: no hay equipación común con la que comparar
+        mediana = None
     for j in jugadores:
         j._ropa_distinta = False
         if j.puntos.ancho > j.puntos.alto:
@@ -156,6 +159,10 @@ def clasificar(jugadores):
         j._ropa_distinta = distinta is None or distinta >= ROPA_DISTINTA or gris >= GRIS_ENTRENADOR
         if getattr(j, "tipo_manual", False):
             j._ropa_distinta = j._ropa_distinta or j.tipo == "entrenador"
+            continue
+        if getattr(j.puntos, "grupo", None):
+            # foto de dos (hermanos): son jugadores; la ropa de uno no dice nada del otro
+            j.tipo, j.tipo_seguro, j._ropa_distinta = "jugador", True, False
             continue
         iris = m.iris_ipd if m and m.iris_ipd else None
         if gris >= GRIS_ENTRENADOR:
@@ -215,7 +222,7 @@ def revisar_encuadre(jugador, plantilla, ajuste=None):
     avisos = []
     p, giro = puntos_y_giro(jugador, plantilla)
     enc = encuadre.Encuadre(**plantilla["encuadre"])
-    c = encuadre.calcular(p, huecos_aspecto(plantilla), enc, ajuste)
+    c = encuadre.calcular(p, huecos_aspecto(plantilla), enc, ajuste, encuadre.zona(plantilla))
     W, H = p.ancho, p.alto
     ancho, alto = c.x1 - c.x0, c.y1 - c.y0
     v = c
@@ -236,8 +243,11 @@ def revisar_encuadre(jugador, plantilla, ajuste=None):
                             f"El recorte se sale de la foto por {peor} ({fuera[peor]:.0%}); "
                             "ese trozo se rellena con el reflejo del borde.", plantilla["id"]))
     m = marcas_de(jugador, giro)
-    if m and m.cara:
-        x0, y0, x1, y1 = m.caja_cara
+    cajas = [m.caja_cara] if m and m.cara else []
+    if getattr(p, "grupo", None):
+        cajas = p.grupo["caras"]       # foto de dos: las dos caras
+    for caja_cara in cajas:
+        x0, y0, x1, y1 = caja_cara
         x0, x1, y0, y1 = x0 * W, x1 * W, y0 * H, y1 * H
         if es_circulo(plantilla):
             # imanes: la foto se ve dentro de un círculo de 0,806 del lado
@@ -249,6 +259,7 @@ def revisar_encuadre(jugador, plantilla, ajuste=None):
         if cortada:
             avisos.append(Aviso(jugador.id, "encuadre", "error",
                                 "La cara queda cortada en el recorte.", plantilla["id"]))
+            break
     if p.cabeza * H < c.y0 - 0.01 * alto:
         avisos.append(Aviso(jugador.id, "encuadre", "error",
                             "Se corta el pelo por arriba.", plantilla["id"]))
@@ -262,7 +273,58 @@ def es_circulo(plantilla):
 # --- todo junto ------------------------------------------------------------------------
 
 def preparar_jugador(j):
-    """Marcas, corrección de la silueta y giro de la cabeza de un jugador."""
+    """Marcas, corrección de la silueta y giro de la cabeza de un jugador (y en básquet,
+    dónde está la pelota)."""
+    avisos = _preparar_jugador(j)
+    from . import deporte
+    if not deporte.es_futbol() and j.puntos.ancho <= j.puntos.alto:
+        avisos += _pelotas(j)
+    return avisos
+
+
+def _pelotas(j):
+    """Básquet: las pelotas de la foto (una por jugador como mucho). Si no se encuentra o no
+    está clara, se avisa para colocarla en el controlador del encuadre."""
+    from . import pelota
+    from .analisis import silueta
+    n = len(j.puntos.grupo["cabezas"]) if j.puntos.grupo else 1
+    # las cabezas (de lo alto del pelo al cuello): ahí no puede estar la pelota
+    hc = j.puntos.alto_cabeza
+    if j.puntos.grupo:
+        cabezas = [[c[0] - 0.3 * (c[2] - c[0]), pc[0], c[2] + 0.3 * (c[2] - c[0]), pc[1] + 0.1 * hc]
+                   for c, pc in zip(j.puntos.grupo["caras"], j.puntos.grupo["cabezas"])]
+    elif j.marcas is not None and j.marcas.cara:
+        c = j.marcas.caja_cara
+        cabezas = [[c[0] - 0.3 * (c[2] - c[0]), j.puntos.cabeza, c[2] + 0.3 * (c[2] - c[0]), j.puntos.cuello + 0.1 * hc]]
+    else:
+        cabezas = []
+    try:
+        # el tronco (de hombros a caderas) para saber si la camiseta es naranja
+        ropa = None
+        m = j.marcas
+        if m is not None and m.pose:
+            xs = [m.hombro_izq[0], m.hombro_der[0], m.cadera_izq[0], m.cadera_der[0]]
+            ys = [m.hombro_izq[1], m.hombro_der[1], m.cadera_izq[1], m.cadera_der[1]]
+            ropa = [min(xs), min(ys), max(xs), max(ys)]
+        cuello = max(c[1] for c in j.puntos.grupo["cabezas"]) if j.puntos.grupo else j.puntos.cuello
+        halladas = pelota.detectar(j.ruta, hc, silueta(j.ruta), cabezas=cabezas, ropa=ropa, cuello=cuello)
+    except Exception:
+        halladas = []
+    # la más clara; en una foto de dos o más, otras solo si son seguras (muchas veces comparten una)
+    elegidas = halladas[:1] + [h for h in halladas[1:] if h["segura"]][:n - 1]
+    j.puntos = replace(j.puntos, pelotas=[p["pelota"] for p in elegidas] or None)
+    if getattr(j, "pelotas_manual", None) is not None:      # ya colocada (o quitada) a mano
+        return []
+    if not elegidas:
+        return [Aviso(j.id, "pelota", "revisar", "No encuentro la pelota: colócala en el controlador del "
+                                                 "encuadre (o márcala con «Marcar la pelota»).")]
+    if not all(p["segura"] for p in elegidas):
+        return [Aviso(j.id, "pelota", "revisar", "No está clara la pelota (rodeada en naranja): "
+                                                 "compruébala en el controlador del encuadre.")]
+    return []
+
+
+def _preparar_jugador(j):
     avisos = []
     if j.puntos.ancho > j.puntos.alto:
         j.marcas = None
@@ -273,6 +335,21 @@ def preparar_jugador(j):
         avisos.append(Aviso(j.id, "calidad", "revisar",
                             "No se ha encontrado bien la cara: revisa su encuadre."))
         j.giro_auto, j.giro_dudoso = 0.0, True
+        return avisos
+    from . import grupo
+    from .analisis import silueta
+    dos = grupo.puntos(j.puntos, m, silueta(j.ruta)) if m.caras > 1 else None
+    if dos is not None:
+        # foto de dos: se encuadran los dos juntos en todos los productos, sin enderezar
+        # la cabeza de uno (torcería al otro)
+        j.puntos = dos
+        j.giro_auto, j.giro_dudoso = 0.0, False
+        n = len(dos.grupo["cabezas"])
+        avisos.append(Aviso(j.id, "pareja", "revisar",
+                            f"Foto de {n} jugadores: salen juntos y centrados; colócalos como quieras "
+                            "en el controlador del encuadre."))
+        if m.apertura_ojos and m.apertura_ojos < OJOS_CERRADOS:
+            avisos.append(Aviso(j.id, "calidad", "revisar", "Puede tener los ojos cerrados."))
         return avisos
     q, hechas = corregir_puntos(j.puntos, m)
     if hechas:

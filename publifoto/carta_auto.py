@@ -67,6 +67,11 @@ def medidas(al, thr=128):
 _pose = None
 
 
+def _en_hilo_mp(fn):
+    from .marcas import en_hilo_mediapipe
+    return en_hilo_mediapipe(fn)
+
+
 def _modelo_pose():
     # una instancia propia con los ajustes de la sesión (no la de marcas.py, que busca
     # con otra confianza sobre la foto entera)
@@ -78,6 +83,7 @@ def _modelo_pose():
     return _pose
 
 
+@_en_hilo_mp
 def puntos_cuerpo(rgba):
     """rgba: el recorte (PIL RGBA, tamaño de la foto). Hombros, caderas... en px."""
     bg = Image.new('RGB', rgba.size, (128, 128, 128))
@@ -114,7 +120,157 @@ def medir_colocacion(rgba, col=None):
     else:
         s = col["cabeza"] / m['headlen']
         como = 'head'
-    return dict(s=float(s), mid=0.5 * (m['cx'] + m['torso_cx']), top=float(m['top']), como=como)
+    mid = 0.5 * (m['cx'] + m['torso_cx'])
+    if not np.isfinite(mid):
+        # no se encuentra el cuello en la silueta (pelo largo sobre los hombros...) y el
+        # tronco queda fuera de la foto: el centro se mide con los hombros y las caderas
+        mid = _centro_con_pose(arr[..., 3] > 128, m['top'], lm)
+    return dict(s=float(s), mid=float(mid), top=float(m['top']), como=como)
+
+
+def _centro_con_pose(sil, top, lm):
+    """Centro del jugador cuando no se encuentra el cuello: media del centro de la cabeza
+    (de lo alto del pelo a 2/3 de los hombros) y del tronco (de hombros a caderas)."""
+    def centro(y0, y1):
+        cs = [np.where(sil[r])[0] for r in range(max(0, int(y0)), min(len(sil), int(y1)))]
+        cs = [(c[0] + c[-1]) / 2 for c in cs if len(c)]
+        return float(np.mean(cs)) if cs else np.nan
+    if lm:
+        sy = (lm['ls'][1] + lm['rs'][1]) / 2
+        hy = (lm['lh'][1] + lm['rh'][1]) / 2
+        mid = 0.5 * (centro(top, top + 2 / 3 * (sy - top)) + centro(sy, hy))
+        if np.isfinite(mid):
+            return mid
+    ys, xs = np.nonzero(sil)
+    return 0.5 * (xs.min() + xs.max())
+
+
+def medir_pareja(alfa, pts, col, encima, ventana, aire_pelota=None):
+    """Foto de dos (grupo.py): escala y anclas como medir_colocacion, con la regla de las
+    fotos de dos. El pelo más alto en la línea del pelo y los dos centrados; de partida, la
+    cabeza media de los dos del tamaño de la de un jugador solo, y se alejan lo justo para
+    que: las dos cabezas queden dentro de la ventana de la foto y sin nada de la carta encima
+    (escudo, temporada, valoración), y las cabezas, el pecho y los codos de los dos quepan
+    en la ventana.
+    alfa: recorte (H x W, 0-255, tamaño de la foto); pts: Puntos de los dos (grupo);
+    encima: alfa (0-1) de lo que la carta pone encima del jugador; ventana: máscara (0-1)
+    de la ventana de la foto. Las dos, del tamaño de la carta."""
+    import cv2
+    from .grupo import BANDA, aire as aire_de
+    H, W = alfa.shape
+    g = pts.grupo
+    hc = pts.alto_cabeza * H
+    filas = np.nonzero((alfa > 128).any(1))[0]
+    top = float(filas[0]) if len(filas) else pts.cabeza * H
+    xs = [x * W for f in g["perfil"] for x in f[1:]]
+    mid = (min(xs) + max(xs)) / 2
+    # puntos de las cabezas (cada uno en su lado) y del pecho y los codos, a 1/8
+    k = 8
+    a = np.asarray(Image.fromarray(alfa).resize((W // k, H // k), Image.BILINEAR)) > 128
+    yy, xx = np.nonzero(a)
+    X, Y = (xx + 0.5) * k, (yy + 0.5) * k
+    # de quién es cada columna: entre una cara y la siguiente acaba uno y empieza el otro
+    cortes = g.get("cortes") or [g["corte"]]
+    quien = np.searchsorted(np.array(cortes) * W, X)
+    cab = np.zeros(len(X), bool)
+    for i, (pelo, cuello) in enumerate(g["cabezas"]):
+        cab |= (quien == i) & (Y >= pelo * H - 0.2 * hc) & (Y <= cuello * H)
+    fin = max(c[1] for c in g["cabezas"]) * H + BANDA * hc
+    cuerpo = (Y <= fin) & ~cab
+    # lo que no puede tapar una cabeza (con 40 px de aire) y lo que queda fuera de la ventana
+    Hc, Wc = ventana.shape
+    tapa = cv2.dilate((encima > 0.25).astype(np.uint8), np.ones((81, 81), np.uint8)) > 0
+    tapa[col["corte"]:] = False
+    aire = int(aire_de("cartas") * Wc)
+    dentro = cv2.erode((ventana > 0.5).astype(np.uint8), np.ones((2 * aire + 1, 2 * aire + 1), np.uint8)) > 0
+    dentro[col["corte"]:] = True        # lo de debajo de la línea dorada ya va cortado
+    s0 = col["cabeza"] / hc
+    # básquet: las pelotas enteras, por encima de la línea dorada y sin textos encima
+    bolas = [(bx * W, by * H, br * H) for bx, by, br in (getattr(pts, "pelotas", None) or [])]
+    if bolas:
+        from .encuadre import AIRE_PELOTA
+        aire_b = int((aire_pelota or AIRE_PELOTA) * Wc)
+        tapa_b, dentro_b = _sitio_carta(col, encima, ventana, aire_b)
+        BX, BY = _borde_pelotas(bolas)
+    for n in range(120):
+        s = s0 * 0.99 ** n
+        cx = np.round(col["centro"] + (X - mid) * s).astype(int)
+        cy = np.round(col["pelo"] + (Y - top) * s).astype(int)
+        fuera = (cx < 0) | (cx >= Wc) | (cy < 0) | (cy >= Hc)
+        cxc, cyc = np.clip(cx, 0, Wc - 1), np.clip(cy, 0, Hc - 1)
+        ok_cab = not np.any(cab & (fuera | tapa[cyc, cxc] | ~dentro[cyc, cxc]))
+        ok_cuerpo = not np.any(cuerpo & (cy < col["corte"]) & (fuera | ~dentro[cyc, cxc]))
+        ok_pelotas = not bolas or _pelotas_caben(BX, BY, s, dict(mid=mid, top=top), col, tapa_b, dentro_b, aire_b)
+        if ok_cab and ok_cuerpo and ok_pelotas:
+            break
+    return dict(s=float(s), mid=float(mid), top=top, como="pareja", s0=float(s0))
+
+
+def _borde_pelotas(bolas, n=32):
+    """Puntos del borde y el centro de cada pelota (px de la foto)."""
+    t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    X = np.concatenate([np.r_[bx + br * np.cos(t), bx] for bx, by, br in bolas])
+    Y = np.concatenate([np.r_[by + br * np.sin(t), by] for bx, by, br in bolas])
+    return X, Y
+
+
+def _sitio_carta(col, encima, ventana, aire):
+    """Lo que no puede tapar una cabeza o una pelota (textos con 40 px de aire) y la ventana
+    de la foto menos 'aire' px por cada borde."""
+    import cv2
+    tapa = cv2.dilate((encima > 0.25).astype(np.uint8), np.ones((81, 81), np.uint8)) > 0
+    tapa[col["corte"]:] = False
+    dentro = cv2.erode((ventana > 0.5).astype(np.uint8), np.ones((2 * aire + 1, 2 * aire + 1), np.uint8)) > 0
+    return tapa, dentro
+
+
+def _pelotas_caben(X, Y, s, med, col, tapa, dentro, aire):
+    """¿Las pelotas (puntos X, Y de la foto) quedan enteras en la carta con escala s?"""
+    Hc, Wc = dentro.shape
+    cx = np.round(col["centro"] + (X - med["mid"]) * s).astype(int)
+    cy = np.round(col["pelo"] + (Y - med["top"]) * s).astype(int)
+    if cy.max() > col["corte"] - aire:          # por encima de la línea dorada, con su margen
+        return False
+    if cx.min() < 0 or cx.max() >= Wc or cy.min() < 0:
+        return False
+    return bool(dentro[cy, cx].all() and not tapa[cy, cx].any())
+
+
+def ajustar_pelotas(med, bolas, col, encima, ventana, aire_pelota):
+    """Básquet, jugador solo: se aleja lo justo (desde su escala de siempre) para que cada
+    pelota quede entera, por encima de la línea dorada con su margen, dentro de la ventana y
+    sin textos encima. bolas: [(cx, cy, r)] en px de la foto."""
+    Wc = ventana.shape[1]
+    aire = int(aire_pelota * Wc)
+    tapa, dentro = _sitio_carta(col, encima, ventana, aire)
+    X, Y = _borde_pelotas(bolas)
+    s = med["s"]
+    for _ in range(150):
+        if _pelotas_caben(X, Y, s, med, col, tapa, dentro, aire):
+            break
+        s *= 0.99
+    return dict(med, s=float(s))
+
+
+def pelotas_en_alfa(rgba, bolas):
+    """Si el recorte se ha dejado la pelota (o un trozo), se añade: el círculo de la pelota
+    con el borde suave. rgba: el recorte (PIL RGBA, tamaño de la foto); bolas en px."""
+    import cv2
+    a = np.array(rgba.getchannel("A"))
+    cambio = False
+    for bx, by, br in bolas:
+        disco = np.zeros(a.shape, np.uint8)
+        cv2.circle(disco, (int(round(bx)), int(round(by))), max(1, int(br * 0.98)), 255, -1, cv2.LINE_AA)
+        dentro = disco > 128
+        if dentro.any() and (a[dentro] > 128).mean() < 0.9:
+            disco = cv2.GaussianBlur(disco, (0, 0), 1.5)
+            a = np.maximum(a, disco)
+            cambio = True
+    if not cambio:
+        return rgba
+    out = rgba.copy()
+    out.putalpha(Image.fromarray(a))
+    return out
 
 
 def colocar(rgba, med, col=None, ajuste=None):
@@ -291,7 +447,8 @@ def en_cache(jugador):
         return None
     if d.get("huella") != _huella(jugador):
         return None
-    if d.get("regla") != REGLA:
+    # sin centro (las medidas de antes de _centro_con_pose): se vuelve a medir
+    if d.get("regla") != REGLA or not np.isfinite(d["colocacion"].get("mid", np.nan)):
         d["colocacion"], d["regla"] = medir_colocacion(Image.open(png).convert("RGBA")), REGLA
         with open(js, "w") as f:
             json.dump(d, f)

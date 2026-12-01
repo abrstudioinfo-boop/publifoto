@@ -15,6 +15,33 @@ from PIL import Image
 
 from .analisis import abrir, _ruta_cache
 
+
+# --- un solo hilo para MediaPipe -------------------------------------------------------
+# Los modelos de MediaPipe se crean y se usan siempre en el mismo hilo. Antes se creaban en
+# el hilo que analizaba el primer equipo y se usaban después desde otros (el análisis de
+# otro equipo, las cartas en varios hilos...): tras una sesión larga (generar fútbol y pasar
+# a básquet) el programa se cerraba de golpe sin ningún mensaje.
+import functools
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+_hilo_mp = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mediapipe")
+_dentro = threading.local()
+
+
+def en_hilo_mediapipe(fn):
+    """Hace que fn (lo que usa los modelos de MediaPipe) se ejecute siempre en su hilo."""
+    @functools.wraps(fn)
+    def envuelta(*a, **k):
+        if getattr(_dentro, "si", False):
+            return fn(*a, **k)
+
+        def correr():
+            _dentro.si = True
+            return fn(*a, **k)
+        return _hilo_mp.submit(correr).result()
+    return envuelta
+
 LADO = 1024
 _pose = None
 _malla = None
@@ -41,6 +68,7 @@ def _importar_mediapipe():
     return mp
 
 
+@en_hilo_mediapipe
 def _modelos():
     global _pose, _malla, _caras
     if _pose is None:
@@ -73,6 +101,9 @@ class Marcas:
     vis_caderas: float = 0.0
     iris_ipd: float = 0.0              # diámetro del iris / distancia entre pupilas (más alto en niños)
     apertura_ojos: float = 0.0         # alto/ancho del ojo (baja con los ojos cerrados)
+    # cada cara de la foto (solo se miden si hay más de una, para las fotos de dos):
+    # {caja: [x0, y0, x1, y1], fuerza, frente: [x, y], barbilla: [x, y]}; None = sin medir
+    personas: list = None
 
     def girada(self, angulo, W, H):
         """Las mismas marcas sobre la foto girada 'angulo' grados (antihorario) sobre su centro."""
@@ -88,15 +119,21 @@ class Marcas:
             # en la imagen la y crece hacia abajo: giro antihorario visible
             return [(x * c + y * s + W / 2) / W, (-x * s + y * c + H / 2) / H]
 
+        def caja(c):
+            x0, y0, x1, y1 = c
+            esquinas = [g([x0, y0]), g([x1, y0]), g([x0, y1]), g([x1, y1])]
+            return [min(e[0] for e in esquinas), min(e[1] for e in esquinas),
+                    max(e[0] for e in esquinas), max(e[1] for e in esquinas)]
+
         d = asdict(self)
         for k in ("ojo_izq", "ojo_der", "frente", "barbilla", "hombro_izq", "hombro_der",
                   "cadera_izq", "cadera_der"):
             d[k] = g(d[k])
         if self.caja_cara:
-            x0, y0, x1, y1 = self.caja_cara
-            esquinas = [g([x0, y0]), g([x1, y0]), g([x0, y1]), g([x1, y1])]
-            d["caja_cara"] = [min(e[0] for e in esquinas), min(e[1] for e in esquinas),
-                              max(e[0] for e in esquinas), max(e[1] for e in esquinas)]
+            d["caja_cara"] = caja(self.caja_cara)
+        if self.personas:
+            d["personas"] = [dict(q, caja=caja(q["caja"]), frente=g(q["frente"]), barbilla=g(q["barbilla"]))
+                             for q in self.personas]
         return Marcas(**d)
 
     # ángulos en grados; positivo = la línea baja hacia la derecha de la foto,
@@ -136,7 +173,13 @@ def medir(ruta, cache=True):
         with open(ruta_cache) as f:
             datos = json.load(f)
         campos = Marcas.__dataclass_fields__
-        return Marcas(**{k: v for k, v in datos.items() if k in campos})
+        m = Marcas(**{k: v for k, v in datos.items() if k in campos})
+        if m.caras > 1 and m.personas is None:
+            # medidas de antes de las fotos de dos: se miden ahora las caras de cada uno
+            m.personas = medir_personas(abrir(ruta).convert("RGB"))
+            with open(ruta_cache, "w") as f:
+                json.dump(asdict(m), f)
+        return m
     im = abrir(ruta).convert("RGB")
     m = medir_imagen(im)
     if cache:
@@ -146,6 +189,7 @@ def medir(ruta, cache=True):
     return m
 
 
+@en_hilo_mediapipe
 def medir_imagen(im):
     pose, malla, caras = _modelos()
     peq = im.copy()
@@ -162,7 +206,7 @@ def medir_imagen(im):
         m.cadera_izq, m.cadera_der = [P[24].x, P[24].y], [P[23].x, P[23].y]
         m.vis_hombros = float(min(P[11].visibility, P[12].visibility))
         m.vis_caderas = float(min(P[23].visibility, P[24].visibility))
-    d = caras.process(a)
+    d = det = caras.process(a)
     m.caras = len(d.detections) if d.detections else 0
     # la malla se busca en un recorte alrededor de la cabeza (las caras son pequeñas
     # en una foto de cuerpo entero), a resolución completa
@@ -206,9 +250,36 @@ def medir_imagen(im):
                     m.iris_ipd = float(np.mean(iris) / ipd)
     for k in ("ojo_izq", "ojo_der", "frente", "barbilla", "caja_cara"):
         setattr(m, k, [float(v) for v in getattr(m, k)])
+    if m.caras > 1:
+        m.personas = medir_personas(im, det)
     return m
 
 
+@en_hilo_mediapipe
+def medir_personas(im, detecciones=None):
+    """Cada cara de la foto con su frente y su barbilla (malla de la cara), para
+    encuadrar juntos a los dos niños de una foto de dos (grupo.py)."""
+    pose, malla, caras = _modelos()
+    if detecciones is None:
+        peq = im.copy()
+        peq.thumbnail((LADO, LADO))
+        detecciones = caras.process(np.ascontiguousarray(np.asarray(peq)))
+    Wo, Ho = im.size
+    personas = []
+    for x in detecciones.detections or []:
+        b = x.location_data.relative_bounding_box
+        caja = [b.xmin, b.ymin, b.xmin + b.width, b.ymin + b.height]
+        q = {"caja": [float(v) for v in caja], "fuerza": float(x.score[0]), "frente": [], "barbilla": []}
+        rr = _malla_en(im, caja, 2.2, 640, malla)
+        if rr:
+            L, ox, oy, sw, sh = rr
+            q["frente"] = [float(v) for v in _xy(L[10], ox, oy, sw, sh, Wo, Ho)]
+            q["barbilla"] = [float(v) for v in _xy(L[152], ox, oy, sw, sh, Wo, Ho)]
+        personas.append(q)
+    return personas
+
+
+@en_hilo_mediapipe
 def _malla_en(im, caja, factor, lado_max, malla):
     """Malla de la cara en un recorte cuadrado alrededor de 'caja' (fracciones)."""
     Wo, Ho = im.size

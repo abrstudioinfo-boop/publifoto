@@ -37,6 +37,7 @@ class Jugador:
     retoque: list = field(default_factory=list)     # granos y rojeces a quitar (retoque.py)
     sin_retoque: bool = False      # el operario ha quitado el retoque de piel de esta foto
     retocar: bool = True           # retoque activo al generar (lo pone el trabajo)
+    pelotas_manual: list = None    # básquet: pelotas marcadas a mano [[cx, cy, r]] (pelota.py)
 
     @property
     def id(self):
@@ -45,6 +46,11 @@ class Jugador:
     @property
     def nombre(self):
         return os.path.splitext(self.id)[0]
+
+
+def _deporte_actual():
+    from . import deporte
+    return deporte.actual()
 
 
 @dataclass
@@ -61,14 +67,23 @@ class Trabajo:
     club: str = None          # nombre del club en las cartas y los imanes; None = el de la plantilla
     carta: str = None         # color de las cartas (cartas.colores); None = el de la plantilla
     temporada: str = None     # «26/27»; None = la temporada actual
+    color_iman: str = None    # imanes rectangulares: color de la franja («#72B9E1»)
+    color_letras: str = None  # y de las letras (None: oscuras o blancas según la franja)
     retocar_piel: bool = True # quitar granos y rojeces notables (retoque.py)
+    # futbol | basquet (deporte.py): sus plantillas y preajustes. Un trabajo nuevo es del
+    # deporte en el que está el programa (si no, la prueba de una plantilla de básquet
+    # devolvía el programa a fútbol a mitad de la subida)
+    deporte: str = field(default_factory=lambda: _deporte_actual())
     subcarpeta: bool = True   # False: los productos van directamente en carpeta_salida
                               # (la carpeta arrastrada); True: en carpeta_salida/<equipo>
 
     @property
     def marca(self):
-        return {"escudo": self.escudo if self.escudo and os.path.exists(self.escudo) else None,
-                "club": self.club, "temporada": self.temporada}
+        from .club import ruta_logo
+        escudo = ruta_logo(self.escudo)
+        return {"escudo": escudo if escudo and os.path.exists(escudo) else None,
+                "club": self.club, "temporada": self.temporada,
+                "color_iman": self.color_iman, "color_letras": self.color_letras}
 
     @property
     def carpeta_equipo(self):
@@ -89,7 +104,8 @@ def buscar_fotos(carpeta):
 def preparar(trabajo, progreso=print):
     """Analiza las fotos y pasa los revisores automáticos: corrigen la silueta, enderezan
     la cabeza en los primeros planos y clasifican jugadores, entrenadores y foto de equipo."""
-    from . import revision
+    from . import deporte, revision
+    deporte.poner(trabajo.deporte)
     fotos = buscar_fotos(trabajo.carpeta_fotos)
     recortes = {}
     if trabajo.carpeta_recortes and os.path.isdir(trabajo.carpeta_recortes):
@@ -121,6 +137,7 @@ def preparar(trabajo, progreso=print):
             j.incluido, j.giro, j.sin_giro_auto = v.incluido, v.giro, v.sin_giro_auto
             j.sin_retoque = v.sin_retoque
             j.revisados = list(v.revisados)
+            j.pelotas_manual = v.pelotas_manual
             if v.tipo_manual:
                 j.tipo, j.tipo_manual = v.tipo, True
         if sin_persona:
@@ -129,6 +146,13 @@ def preparar(trabajo, progreso=print):
         trabajo.jugadores.append(j)
     progreso("Revisando clasificación...")
     avisos += revision.clasificar(trabajo.jugadores)
+    # básquet: la pelota solo la llevan los jugadores (los entrenadores salen sin ella)
+    tipos = {j.id: j.tipo for j in trabajo.jugadores}
+    for j in trabajo.jugadores:
+        if j.tipo != "jugador" and getattr(j.puntos, "pelotas", None):
+            from dataclasses import replace as _replace
+            j.puntos = _replace(j.puntos, pelotas=None)       # lo redondo de un entrenador no cuenta
+    avisos = [a for a in avisos if not (a.revisor == "pelota" and tipos.get(a.foto) != "jugador")]
     for j in trabajo.jugadores:
         if j.id not in previos and j.incluido:
             j.incluido = j.tipo != "equipo"
@@ -221,6 +245,8 @@ def generar(trabajo, progreso=print):
     """Genera los productos elegidos. Van a la vez (cada uno en su hilo) y, dentro de
     cada producto, se preparan varios jugadores a la vez; el resultado es el mismo que
     haciéndolos de uno en uno."""
+    from . import deporte
+    deporte.poner(trabajo.deporte)     # cada equipo con las plantillas de su deporte
     for j in trabajo.jugadores:
         j.retocar = trabajo.retocar_piel
     productos.limpiar_cache()
@@ -369,7 +395,8 @@ def _generar_raster(p, jug, trabajo, aj, imp, edi, progreso, hilos):
 def guardar_proyecto(trabajo):
     os.makedirs(trabajo.carpeta_equipo, exist_ok=True)
     datos = {
-        "version": 2, "equipo": trabajo.equipo, "escudo": trabajo.escudo, "club": trabajo.club,
+        "version": 2, "deporte": trabajo.deporte, "equipo": trabajo.equipo, "escudo": trabajo.escudo,
+        "club": trabajo.club, "color_iman": trabajo.color_iman, "color_letras": trabajo.color_letras,
         "carta": trabajo.carta,
         "temporada": trabajo.temporada, "carpeta_fotos": trabajo.carpeta_fotos,
         "carpeta_recortes": trabajo.carpeta_recortes, "carpeta_salida": trabajo.carpeta_salida,
@@ -377,7 +404,8 @@ def guardar_proyecto(trabajo):
         "productos": trabajo.productos, "ajustes": trabajo.ajustes,
         "jugadores": [{"foto": j.id, "tipo": j.tipo, "incluido": j.incluido, "giro": j.giro,
                        "tipo_manual": j.tipo_manual, "sin_giro_auto": j.sin_giro_auto,
-                       "revisados": j.revisados, "sin_retoque": j.sin_retoque}
+                       "revisados": j.revisados, "sin_retoque": j.sin_retoque,
+                       "pelotas_manual": j.pelotas_manual}
                       for j in trabajo.jugadores],
     }
     with open(trabajo.ruta_proyecto, "w", encoding="utf-8") as f:
@@ -387,15 +415,19 @@ def guardar_proyecto(trabajo):
 def abrir_proyecto(ruta, progreso=print):
     with open(ruta, encoding="utf-8") as f:
         d = json.load(f)
-    t = Trabajo(equipo=d["equipo"], carpeta_fotos=d["carpeta_fotos"], carpeta_salida=d["carpeta_salida"],
+    from . import deporte
+    deporte.poner(d.get("deporte", "futbol"))     # el proyecto se abre en su deporte
+    t = Trabajo(equipo=d["equipo"], deporte=d.get("deporte", "futbol"), carpeta_fotos=d["carpeta_fotos"], carpeta_salida=d["carpeta_salida"],
                 carpeta_recortes=d.get("carpeta_recortes"), productos=d["productos"], ajustes=d.get("ajustes", {}),
                 escudo=d.get("escudo"), club=d.get("club"), carta=d.get("carta"), temporada=d.get("temporada"),
+                color_iman=d.get("color_iman"), color_letras=d.get("color_letras"),
                 subcarpeta=d.get("subcarpeta", True), retocar_piel=d.get("retocar_piel", True))
     t.jugadores = []
     for x in d["jugadores"]:
         j = Jugador(ruta=os.path.join(t.carpeta_fotos, x["foto"]), tipo=x["tipo"], incluido=x["incluido"],
                     giro=x.get("giro", 0.0), sin_giro_auto=x.get("sin_giro_auto", False),
-                    revisados=list(x.get("revisados", [])), sin_retoque=x.get("sin_retoque", False))
+                    revisados=list(x.get("revisados", [])), sin_retoque=x.get("sin_retoque", False),
+                    pelotas_manual=x.get("pelotas_manual"))
         if "tipo_manual" in x:
             j.tipo_manual = x["tipo_manual"]
         elif os.path.exists(j.ruta):

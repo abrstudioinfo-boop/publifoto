@@ -9,6 +9,10 @@ las de los otros equipos. Desde 2026 (formato «capas», ver herramientas/prepar
 cada plantilla ya lleva el escudo y el nombre de su equipo y no se cambian: el jugador va
 entre la carta de detrás y las capas de encima (la que lo corta en la línea dorada y los
 textos), con su sombra.
+
+Las de 2027 vienen en CMYK y con ajustes de color encima de todo: la carta se hace en CMYK con
+las tintas de la plantilla (completa.tif) y solo se rehace la zona del jugador y su sombra,
+que se pasa a Coated FOGRA39 y lleva los mismos ajustes que la plantilla.
 """
 import os
 import threading
@@ -16,11 +20,12 @@ import unicodedata
 
 import cv2
 import numpy as np
+import tifffile
 from PIL import Image
 
 from . import color, productos
 from .herramientas.preparar_carta import aplicar_lut
-from .herramientas.preparar_carta_capas import _sombra
+from .herramientas.preparar_carta_capas import _sombra, ajustar_cmyk
 
 _cache = {}
 _cache_club = {}
@@ -43,30 +48,43 @@ def colores(p):
 
 
 # escudos de otros deportes del mismo pueblo (AMPOSTA BASQUET no es el C.F. Amposta)
-_OTRO_DEPORTE = ("basquet", "basket", "handbol", "handball", "hoquei", "hockey", "volei", "voley", "rugbi",
+_OTRO_DEPORTE = ("basquet", "basket", "futbolsala", "futsal", "handbol", "handball", "hoquei", "hockey", "volei", "voley", "rugbi",
                  "rugby", "patinatge", "natacio", "atletisme", "tennis")
 
 
 def _de_futbol(n):
-    return not any(d in n for d in _OTRO_DEPORTE)
+    from . import deporte
+    # en básquet la lista de escudos ya es solo de básquet
+    return not deporte.es_futbol() or not any(d in n for d in _OTRO_DEPORTE)
+
+
+def _mejor_carta(p, nombre_escudo):
+    """(clave de la carta que más palabras comparte con el nombre del escudo, None = la
+    principal; cuántas comparte). «FEMENI CANTAIRES» va con «CANTAIRES FEMENÍ» y no con
+    «CANTAIRES MASCULÍ», aunque las dos digan «cantaires»."""
+    n = _simple(nombre_escudo)
+    if not n or not _de_futbol(n):
+        return None, 0
+    mejor, puntos = None, 0
+    candidatas = [(None, p.get("buscar", []))] + [(k, v.get("buscar", [])) for k, v in p.get("variantes", {}).items()]
+    for clave, buscar in candidatas:
+        pts = sum(1 for b in buscar if _simple(b) and _simple(b) in n)
+        if pts > puntos:
+            mejor, puntos = clave, pts
+    return mejor, puntos
 
 
 def color_para(p, nombre_escudo):
     """El color de carta que va con el escudo elegido (por su nombre), o None (el de la
     plantilla) si ninguno lo nombra."""
-    n = _simple(nombre_escudo)
-    if not n or not _de_futbol(n):
-        return None
-    for clave, v in p.get("variantes", {}).items():
-        if any(_simple(b) in n for b in v.get("buscar", [])):
-            return clave
-    return None
+    clave, pts = _mejor_carta(p, nombre_escudo)
+    return clave if pts else None
 
 
 def es_club_de_plantilla(p, nombre_escudo):
     """¿El escudo elegido es el del club de la plantilla (el de Amposta)?"""
-    n = _simple(nombre_escudo)
-    return bool(n) and _de_futbol(n) and any(_simple(b) in n for b in p.get("buscar", []))
+    clave, pts = _mejor_carta(p, nombre_escudo)
+    return bool(pts) and clave is None
 
 
 def es_del_equipo(p, nombre_escudo, clave):
@@ -94,6 +112,13 @@ def nombre_club(p, clave=None):
     return _variante(p, clave)[1].get("texto", "")
 
 
+def _ruta_mascara(p, clave, c, base):
+    v = (p.get("variantes") or {}).get(clave) if clave else None
+    if v and v.get("mascara") and os.path.exists(os.path.join(c, v["mascara"])):
+        return os.path.join(c, v["mascara"])
+    return os.path.join(base, p["mascara"])
+
+
 def _plantilla_px(p, clave=None):
     # por carpeta y fecha: al actualizar la plantilla se vuelve a leer
     c, _ = _variante(p, clave)
@@ -104,12 +129,42 @@ def _plantilla_px(p, clave=None):
             _cache.clear()
         _cache[id_] = dict(
             fondo=np.asarray(Image.open(os.path.join(c, p["fondo"])).convert("RGB"), np.float32),
-            mascara=np.asarray(Image.open(os.path.join(base, p["mascara"])), np.float32) / 255,
+            # la ventana de la foto: la de la carta principal o, si esa carta tiene la suya (básquet:
+            # cada club con su diseño), la suya
+            mascara=np.asarray(Image.open(_ruta_mascara(p, clave, c, base)), np.float32) / 255,
             encima=np.asarray(Image.open(os.path.join(c, p["encima"])), np.float32),
             lut=np.load(os.path.join(c, p["lut"])) if p.get("lut") else None,
             sombra=p["sombra"] if isinstance(p.get("sombra"), dict) else None,
+            cmyk=_tintas(p, c, clave),
         )
     return _cache[id_]
+
+
+def _tintas(p, c, clave=None):
+    """Plantilla en CMYK (2027): la carta sin jugador con las tintas de Photoshop, las capas de
+    detrás y de encima (para los editables) y los ajustes de color (los de la carta del equipo
+    si los tiene propios). None si es RGB."""
+    cm = p.get("cmyk")
+    if not cm:
+        return None
+    propios = ((p.get("variantes") or {}).get(clave) or {}).get("ajustes") if clave else None
+    if propios:
+        cm = dict(cm, ajustes=propios)
+
+    def leer(nombre):
+        return tifffile.imread(os.path.join(c, cm[nombre]))
+    encima_alfa = Image.open(os.path.join(c, p["encima"])).getchannel("A")
+    return dict(completa=leer("completa").astype(np.float32),
+                fondo_img=Image.fromarray(leer("fondo"), "CMYK"),
+                encima_img=Image.fromarray(leer("encima"), "CMYK"), encima_alfa=encima_alfa,
+                ajustes=cm.get("ajustes") or {})
+
+
+def _negro_cmyk():
+    """El negro de la sombra (RGB 0, 0, 0) en Coated FOGRA39."""
+    if "negro" not in _cache_club:
+        _cache_club["negro"] = color.a_cmyk(Image.new("RGB", (1, 1), (0, 0, 0))).getpixel((0, 0))
+    return _cache_club["negro"]
 
 
 SRA3_MM = (320, 450)
@@ -141,15 +196,58 @@ def fondo_club(p, clave=None, marca=None):
     if id_ not in _cache_club:
         e = t["encima"]
         ea = e[:, :, 3:4] / 255
-        if len(_cache_club) > 1:
+        if len([k for k in _cache_club if k != "negro"]) > 1:
             _cache_club.clear()
-        _cache_club[id_] = (e[:, :, :3] * ea + t["fondo"] * (1 - ea), [("Fondo", fondo, None, 0, 0)])
+        capa = ("Fondo", t["cmyk"]["fondo_img"] if t["cmyk"] else fondo, None, 0, 0)
+        _cache_club[id_] = (e[:, :, :3] * ea + t["fondo"] * (1 - ea), [capa])
     return _cache_club[id_]
+
+
+def _componer_cmyk(p, clave, t, jugador, k, alfa):
+    """Plantilla en CMYK (2027): la carta con las tintas de la plantilla; en la zona del jugador,
+    la carta de detrás con su sombra y el jugador (pasados a FOGRA39 y con los ajustes de la
+    plantilla) y encima el corte y los textos de la plantilla. Devuelve (carta CMYK, capas)."""
+    W, H = p["lienzo"]
+    tc = t["cmyk"]
+    aj = tc["ajustes"]
+    fondo_club(p, clave)
+    carta = tc["completa"].copy()
+    capas = [("Fondo", tc["fondo_img"], None, 0, 0)]
+    ys, xs = np.nonzero(alfa > 0.002)
+    if len(ys):
+        s = t["sombra"]
+        m = int(s["crece"] + 3 * s["difumina"] + abs(s.get("dy", 0)) + abs(s.get("dx", 0))) if s else 4
+        y0, y1 = max(0, ys.min() - m), min(H, ys.max() + 1 + m)
+        x0, x1 = max(0, xs.min() - m), min(W, xs.max() + 1 + m)
+        sl = (slice(y0, y1), slice(x0, x1))
+        a = alfa[sl]
+        jug = k[sl][:, :, :3]
+        f = _sombra(a, s) if s else np.ones_like(a)
+        comp = jug * a[..., None] + t["fondo"][sl] * f[..., None] * (1 - a[..., None])
+        en_cmyk = np.asarray(color.a_cmyk(Image.fromarray(np.clip(comp + .5, 0, 255).astype(np.uint8))), np.float32)
+        nuevo = ajustar_cmyk(en_cmyk / 255, aj) * 255
+        # donde no hay jugador ni sombra, la carta de la plantilla tal cual
+        w = np.maximum(a, np.clip((1 - f) / max(s["fuerza"], 1e-6) * 40, 0, 1) if s else 0)[..., None]
+        zona = tc["completa"][sl] * (1 - w) + nuevo * w
+        ea = t["encima"][sl][:, :, 3:4] / 255
+        carta[sl] = tc["completa"][sl] * ea + zona * (1 - ea)
+        alto, ancho = a.shape
+        if s:
+            capas.append(("Sombra", Image.new("CMYK", (ancho, alto), _negro_cmyk()),
+                          Image.fromarray(np.clip((1 - f) * 255 + .5, 0, 255).astype(np.uint8), "L"), int(x0), int(y0)))
+        jug_cmyk = np.asarray(color.a_cmyk(Image.fromarray(np.clip(jug + .5, 0, 255).astype(np.uint8))), np.float32)
+        jug_cmyk = ajustar_cmyk(jug_cmyk / 255, aj) * 255
+        capas.append((jugador.nombre, Image.fromarray(np.clip(jug_cmyk + .5, 0, 255).astype(np.uint8), "CMYK"),
+                      Image.fromarray(np.clip(a * 255 + .5, 0, 255).astype(np.uint8), "L"), int(x0), int(y0)))
+    capas.append(("Corte y textos", tc["encima_img"], tc["encima_alfa"], 0, 0))
+    return Image.fromarray(np.clip(carta + .5, 0, 255).astype(np.uint8), "CMYK"), capas
 
 
 def _componer_capas(p, clave, t, jugador, k, alfa):
     """Formato «capas»: la carta de detrás, la sombra y el jugador (solo donde deja ver la
     máscara) y encima las capas que lo cortan y los textos, como en Photoshop."""
+    if t.get("cmyk"):
+        return _componer_cmyk(p, clave, t, jugador, k, alfa)
     W, H = p["lienzo"]
     completa, capas = fondo_club(p, clave)
     capas = list(capas)
@@ -182,6 +280,127 @@ def _componer_capas(p, clave, t, jugador, k, alfa):
     return Image.fromarray(np.clip(carta + .5, 0, 255).astype(np.uint8)), capas
 
 
+def ajuste_carta(jugador, ajuste):
+    """El retoque de la foto encima del preajuste de las cartas (preajustes.py): el de los
+    jugadores solos o, en las fotos de dos o más, la altura del preajuste de grupos."""
+    from . import preajustes
+    if getattr(jugador.puntos, "grupo", None):
+        dy = preajustes.grupo("cartas").get("dy")
+        return preajustes.componer({"dy": dy}, ajuste) if dy else ajuste
+    return preajustes.componer(preajustes.solo("cartas"), ajuste)
+
+
+def preajuste_grupo(p, jugador, rec, ajuste, clave=None):
+    """Lo que hay que guardar como preajuste de grupos de las cartas para que salgan como
+    los ha dejado el operario: el aire hasta el borde de la ventana de la foto (la distancia
+    mínima de cabezas, pecho y codos al borde) y la altura (dy)."""
+    from . import carta_auto
+    from .grupo import BANDA
+    t = _plantilla_px(p, clave)
+    col = p.get("colocacion", carta_auto.COLOCACION)
+    med = colocacion_pareja(p, jugador, rec, clave, t)
+    aj = ajuste_carta(jugador, ajuste) or {}
+    pts = productos.puntos_y_giro(jugador, p)[0]
+    alfa = np.asarray(rec.getchannel("A"))
+    H, W = alfa.shape
+    k = 8
+    a = np.asarray(Image.fromarray(alfa).resize((W // k, H // k), Image.BILINEAR)) > 128
+    yy, xx = np.nonzero(a)
+    X, Y = (xx + 0.5) * k, (yy + 0.5) * k
+    hc = pts.alto_cabeza * H
+    fin = max(c[1] for c in pts.grupo["cabezas"]) * H + BANDA * hc
+    bx0, by0, bx1, by1 = col["caja"]
+    s = med["s"] * aj.get("zoom", 1.0)
+    # sin el movimiento de lado: el programa los centra, el aire se mide ya centrados
+    cx = col["centro"] + (X - med["mid"]) * s
+    cy = col["pelo"] + (Y - med["top"]) * s + aj.get("dy", 0.0) * (by1 - by0)
+    ventana = t["mascara"] > 0.5
+    Hc, Wc = ventana.shape
+    dentro = (Y <= fin) & (cy < col["corte"]) & (cx >= 0) & (cx < Wc) & (cy >= 0)
+    if not dentro.any():
+        return {"dy": round(aj.get("dy", 0.0), 4)}
+    # la misma medida que el recorte de la ventana (cuadrado): distancia de tablero
+    d = cv2.distanceTransform(ventana.astype(np.uint8), cv2.DIST_C, 3)
+    m = float(d[cy[dentro].astype(int), cx[dentro].astype(int)].min())
+    return {"aire": round(max(0.0, m - 1) / Wc, 4), "dy": round(aj.get("dy", 0.0), 4)}
+
+
+def colocacion(p, jugador, rec, med, clave=None, t=None):
+    """Dónde va el jugador en la carta de este color, con lo que cambia según la foto: las
+    fotos de dos o más (grupo.py) y, en básquet, la pelota entera (pelota.py). rec: el
+    recorte (ya girado). Devuelve (recorte, con la pelota si se la había dejado; colocación)."""
+    from . import carta_auto, preajustes
+    from .encuadre import AIRE_PELOTA
+    pts = productos.puntos_y_giro(jugador, p)[0]
+    W, H = rec.size
+    bolas = [(bx * W, by * H, br * H) for bx, by, br in (getattr(pts, "pelotas", None) or [])]
+    if bolas:
+        rec = carta_auto.pelotas_en_alfa(rec, bolas)
+    if getattr(jugador.puntos, "grupo", None):
+        return rec, colocacion_pareja(p, jugador, rec, clave, t)
+    if bolas:
+        t = t or _plantilla_px(p, clave)
+        col = p.get("colocacion", carta_auto.COLOCACION)
+        med = carta_auto.ajustar_pelotas(med, bolas, col, t["encima"][..., 3] / 255, t["mascara"],
+                                         preajustes.pelota("cartas") or AIRE_PELOTA)
+    return rec, med
+
+
+def aire_pelota(p, jugador, ajuste, clave=None):
+    """Básquet: el margen de la pelota tal como ha quedado en la carta con el retoque
+    'ajuste' (para guardarlo como preajuste): lo que le falta para tocar la línea dorada o el
+    borde de la ventana de la foto, en fracción del ancho de la carta."""
+    from . import carta_auto
+    hecho = jugador.carta or carta_auto.en_cache(jugador)
+    if not hecho:
+        return None
+    rec = Image.open(hecho[0]).convert("RGBA")
+    giro = productos.giro_total(jugador, p)
+    if giro:
+        from .analisis import girar
+        rec = girar(rec, giro)
+    t = _plantilla_px(p, clave)
+    rec, med = colocacion(p, jugador, rec, hecho[1], clave, t)
+    pts = productos.puntos_y_giro(jugador, p)[0]
+    W, H = rec.size
+    bolas = [(bx * W, by * H, br * H) for bx, by, br in (getattr(pts, "pelotas", None) or [])]
+    if not bolas:
+        return None
+    col = p.get("colocacion", carta_auto.COLOCACION)
+    a = ajuste_carta(jugador, ajuste) or {}
+    s = med["s"] * a.get("zoom", 1.0)
+    bx0, by0, bx1, by1 = col["caja"]
+    X, Y = carta_auto._borde_pelotas(bolas)
+    cx = col["centro"] + (X - med["mid"]) * s + a.get("dx", 0.0) * (bx1 - bx0)
+    cy = col["pelo"] + (Y - med["top"]) * s + a.get("dy", 0.0) * (by1 - by0)
+    ventana = (t["mascara"] > 0.5).astype(np.uint8)
+    Hc, Wc = ventana.shape
+    d = cv2.distanceTransform(ventana, cv2.DIST_C, 3)
+    xi, yi = np.clip(cx.astype(int), 0, Wc - 1), np.clip(cy.astype(int), 0, Hc - 1)
+    m = min(float(col["corte"] - cy.max()), float(d[yi, xi].min()))
+    return max(0.0, m) / Wc
+
+
+def colocacion_pareja(p, jugador, rec, clave=None, t=None):
+    """Foto de dos: dónde va la pareja en la carta de este color (grupo.py), medido con lo
+    que esta carta pone encima del jugador. rec: el recorte (ya girado si lleva giro)."""
+    from . import carta_auto
+    t = t or _plantilla_px(p, clave)
+    col = p.get("colocacion", carta_auto.COLOCACION)
+    pts, giro = productos.puntos_y_giro(jugador, p)
+    from . import preajustes
+    from .grupo import aire
+    bolas = tuple(tuple(b) for b in (getattr(pts, "pelotas", None) or []))
+    clave_c = ("pareja", jugador.ruta, rec.size, giro, _variante(p, clave)[0], aire("cartas"), bolas,
+               preajustes.pelota("cartas"))
+    with _cerrojo:
+        if clave_c not in _girados:
+            _girados[clave_c] = carta_auto.medir_pareja(np.asarray(rec.getchannel("A")), pts, col,
+                                                        t["encima"][..., 3] / 255, t["mascara"],
+                                                        preajustes.pelota("cartas"))
+        return _girados[clave_c]
+
+
 def componer(p, jugador, ajuste=None, clave=None, marca=None):
     """Devuelve (carta RGB, capas para el PSD). clave: el color de carta (None, el de la
     plantilla); marca: {escudo, club} del club."""
@@ -204,8 +423,9 @@ def componer(p, jugador, ajuste=None, clave=None, marca=None):
             if clave_giro not in _girados:
                 _girados[clave_giro] = carta_auto.medir_colocacion(rec, col)
         med = _girados[clave_giro]
+    rec, med = colocacion(p, jugador, rec, med, clave, t)
     kid = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    kid.paste(carta_auto.colocar(rec, med, col, ajuste), tuple(col["caja"][:2]))
+    kid.paste(carta_auto.colocar(rec, med, col, ajuste_carta(jugador, ajuste)), tuple(col["caja"][:2]))
     k = np.asarray(kid, np.float32)
     alfa = k[:, :, 3] / 255 * t["mascara"]
     if p.get("formato") == "capas":
@@ -309,8 +529,11 @@ def generar(p, jugadores, equipo, ajustes, imp, edi, progreso=print, hilos=None,
     if tif is not None and ultima is not None:
         if editable:
             t = _plantilla_px(p, clave)
-            tif.añadir("Corte y textos", Image.fromarray(np.clip(t["encima"] + .5, 0, 255).astype(np.uint8),
-                                                         "RGBA"), None, 0, 0)
+            if t["cmyk"]:
+                tif.añadir("Corte y textos", t["cmyk"]["encima_img"], t["cmyk"]["encima_alfa"], 0, 0)
+            else:
+                tif.añadir("Corte y textos", Image.fromarray(np.clip(t["encima"] + .5, 0, 255).astype(np.uint8),
+                                                             "RGBA"), None, 0, 0)
         salidas.append(tif.guardar(os.path.join(imp, nombre_todos), ultima))
         salidas.append(hojas.cerrar())
     return salidas
@@ -326,6 +549,20 @@ def _jugador_con_sombra(capas):
     y0 = min(c[4] for c in capas)
     x1 = max(c[3] + c[1].width for c in capas)
     y1 = max(c[4] + c[1].height for c in capas)
+    if any(c[1].mode == "CMYK" for c in capas):
+        # plantillas en CMYK: tintas y alfa aparte
+        tinta = np.zeros((y1 - y0, x1 - x0, 4), np.float32)
+        a = np.zeros((y1 - y0, x1 - x0), np.float32)
+        for _, im, alfa, x, y in capas:
+            c = np.asarray(im, np.float32)
+            ca = np.asarray(alfa, np.float32) / 255 if alfa is not None else np.ones(c.shape[:2], np.float32)
+            sl = (slice(y - y0, y - y0 + im.height), slice(x - x0, x - x0 + im.width))
+            ab = a[sl]
+            na = ca + ab * (1 - ca)
+            tinta[sl] = (c * ca[..., None] + tinta[sl] * (ab * (1 - ca))[..., None]) / np.maximum(na, 1e-6)[..., None]
+            a[sl] = na
+        return (Image.fromarray(np.clip(tinta + .5, 0, 255).astype(np.uint8), "CMYK"),
+                Image.fromarray(np.clip(a * 255 + .5, 0, 255).astype(np.uint8), "L"), int(x0), int(y0))
     rgb = np.zeros((y1 - y0, x1 - x0, 3), np.float32)
     a = np.zeros((y1 - y0, x1 - x0), np.float32)
     for _, im, _, x, y in capas:                      # de abajo arriba
@@ -348,7 +585,8 @@ def _una(p, j, equipo, ajustes, imp, edi, clave=None, marca=None, suelta=True):
     nombre = productos.nombre_archivo(p, equipo, foto=j.nombre)
     carta_cmyk = color.a_cmyk(carta)
     hechos = [productos.guardar_raster(carta_cmyk, os.path.join(imp, nombre), "tif")] if suelta else []
-    hechos.append(productos.guardar_psd(capas, tuple(p["lienzo"]), "CMYK", os.path.join(edi, nombre), carta_cmyk))
+    if p.get("editable"):          # sin «editable»: solo el TIFF y el PDF con todas
+        hechos.append(productos.guardar_psd(capas, tuple(p["lienzo"]), "CMYK", os.path.join(edi, nombre), carta_cmyk))
     # formato «capas»: [Fondo, Sombra, jugador, Corte y textos]; lo del medio es del jugador
     capa = _jugador_con_sombra(capas[1:-1]) if p.get("formato") == "capas" else None
     return hechos, carta_cmyk, capa

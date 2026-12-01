@@ -4,6 +4,7 @@ Photoshop guarda las capas en la etiqueta TIFF 37724 (ImageSourceData) con el
 mismo formato que la sección de capas de un PSD, pero con el orden de bytes del
 TIFF (en los archivos de Windows, little-endian, y las firmas al revés: 'MIB8').
 """
+import os
 import io
 import struct
 import zlib
@@ -75,11 +76,16 @@ def _canal(comp, datos, alto, ancho, le):
 def leer_capas(ruta, cargar_pixeles=True, solo=None):
     """Devuelve (tamaño, modo, capas). Cada capa: dict con nombre, caja, opacidad,
     modo de fusión, visible y, si se pide, la imagen PIL RGBA o CMYK+A."""
-    tif = tifffile.TiffFile(ruta)
-    pag = tif.pages[0]
+    try:
+        tif = tifffile.TiffFile(ruta)
+        pag = tif.pages[0]
+        datos = pag.tags[37724].value
+    except Exception:
+        raise ValueError(f"«{os.path.basename(ruta)}» no tiene las capas de Photoshop o está incompleto (¿se ha "
+                         "copiado o descargado entero?). Guárdalo en Photoshop como TIFF con capas.") from None
     le = tif.byteorder == "<"
-    datos = pag.tags[37724].value
-    assert datos.startswith(CABECERA), "El TIFF no tiene capas de Photoshop"
+    if not datos.startswith(CABECERA):
+        raise ValueError(f"«{os.path.basename(ruta)}» no tiene las capas de Photoshop: guárdalo como TIFF con capas.")
     r = Lector(datos[len(CABECERA):], le)
     capas = []
     while True:

@@ -29,18 +29,38 @@ ACTUALIZABLES = {
 }
 
 
+EXTENSIONES = {"sobremesa": (".pdf",), "imanes": (".ai", ".pdf"), "pared": (".tif", ".tiff"),
+               "15x20": (".tif", ".tiff"), "cartas": (".tif", ".tiff")}
+
 ORIGINAL = "La que viene con el programa"
 
 
 def propia(id_):
     """¿Hay una copia de la plantilla en la carpeta del usuario (actualizada o con el
-    encuadre cambiado)?"""
-    return os.path.normcase(productos.carpeta_plantilla(id_)) ==         os.path.normcase(os.path.join(productos.carpeta_plantillas_usuario(), id_))
+    encuadre cambiado)? En básquet, ¿se ha subido?"""
+    if not productos.disponible(id_):
+        return False
+    return os.path.normcase(productos.carpeta_plantilla(id_)) == \
+        os.path.normcase(os.path.join(productos.carpeta_plantillas_usuario(), id_))
 
 
 def info(id_):
     """Texto con la plantilla que se está usando."""
+    if id_ == "imanes_rect" and not propia(id_):
+        return "La dibuja el programa con el color de cada equipo (se elige en «Club»)"
+    from . import deporte
     marca = os.path.join(productos.carpeta_plantillas_usuario(), id_, "actualizada.json")
+    if not deporte.es_futbol():
+        if not productos.disponible(id_):
+            return "Falta subirla: sin ella este producto no se puede hacer en básquet"
+        if id_ in productos.SIN_DIBUJO and not os.path.exists(marca) and not propia(id_):
+            return ("La dibuja el programa con el color de cada equipo" if id_ == "imanes_rect"
+                    else "La misma que en fútbol (no lleva nada dibujado)")
+        if os.path.exists(marca):
+            with open(marca, encoding="utf-8") as f:
+                d = json.load(f)
+            return f"Subida el {d['fecha']} con «{d['archivo']}»"
+        return "Subida"
     if not propia(id_) and os.path.exists(marca):
         return (ORIGINAL + " (la actualizada era de una versión anterior del programa: "
                 "vuelve a actualizarla si la necesitas)")
@@ -57,7 +77,10 @@ def guardar_encuadre(id_, enc):
     """Guarda el encuadre predeterminado del producto (cuánto ocupa el jugador en el
     hueco). Si la plantilla es la del programa, se copia antes a la carpeta del
     usuario: la del programa no se toca y «Volver a la original» la recupera."""
+    from . import deporte
     carpeta = os.path.join(productos.carpeta_plantillas_usuario(), id_)
+    if not deporte.es_futbol() and not productos.disponible(id_):
+        raise ValueError("Primero sube la plantilla de básquet de este producto.")
     if not propia(id_):
         shutil.rmtree(carpeta, ignore_errors=True)
         shutil.copytree(os.path.join(productos.PLANTILLAS, id_), carpeta)
@@ -80,48 +103,138 @@ def _resumen(p):
     return f"lienzo de {p['lienzo'][0]} x {p['lienzo'][1]} px con escudo"
 
 
+def _preparar_cartas(origenes, nueva, vieja, progreso):
+    """Cartas: se parte de una copia de la plantilla que se usa (con las cartas de todos los
+    equipos) y cada TIFF sustituye solo la carta de su equipo, por el nombre del archivo. Así
+    actualizar la de Tortosa no se lleva la del Amposta.
+    Básquet: el club sale del nombre del archivo (sin lista fija) y, si aún no hay cartas de
+    básquet, se empieza de cero (nunca con las de fútbol)."""
+    from . import deporte
+    from .herramientas.preparar_carta_capas import actualizar_equipos
+    if not deporte.es_futbol():
+        if productos.disponible("cartas"):
+            progreso("Copiando las cartas de básquet que ya había...")
+            shutil.copytree(vieja["_carpeta"], nueva, ignore=shutil.ignore_patterns("actualizada.json"))
+        else:
+            os.makedirs(nueva)
+        return actualizar_equipos(origenes, nueva, progreso, libre=True, anterior=productos.plantilla_fabrica("cartas"))
+    progreso("Copiando las cartas de todos los equipos...")
+    shutil.copytree(vieja["_carpeta"], nueva, ignore=shutil.ignore_patterns("actualizada.json"))
+    variantes = {}
+    for k, v in vieja.get("variantes", {}).items():
+        if "_ruta" in v:      # las que vienen con el programa
+            shutil.copytree(v["_ruta"], os.path.join(nueva, "variantes", k), dirs_exist_ok=True)
+        variantes[k] = {kk: vv for kk, vv in v.items() if kk != "_ruta"}
+    ruta = os.path.join(nueva, "plantilla.json")
+    with open(ruta, encoding="utf-8") as f:
+        p = json.load(f)
+    p["variantes"] = variantes
+    with open(ruta, "w", encoding="utf-8") as f:
+        json.dump(p, f, ensure_ascii=False, indent=2)
+    return actualizar_equipos(origenes, nueva, progreso)
+
+
+def _medida_pdf(ruta):
+    import pymupdf as fitz
+    r = fitz.open(ruta)[0].rect
+    return [round(r.width, 1), round(r.height, 1)]
+
+
+def _misma_medida(id_, p, carpeta):
+    """Que el archivo subido sea de verdad de ese producto: mide lo mismo que la plantilla de
+    fútbol del programa (las de básquet son las mismas con otras letras y logos). Así no se
+    puede poner, por ejemplo, una carta en el 15x20 aunque las dos sean TIFF."""
+    ref = productos.plantilla_fabrica(id_)
+    nombre = ACTUALIZABLES[id_][0].lower()
+    if p.get("lienzo") and ref.get("lienzo"):
+        a, b = p["lienzo"], ref["lienzo"]
+        if abs(a[0] / a[1] - b[0] / b[1]) > 0.02 or not 0.8 < a[0] / b[0] < 1.25:
+            raise ValueError(f"El archivo no parece de {nombre}: mide {a[0]} x {a[1]} px y la plantilla de "
+                             f"{nombre} mide {b[0]} x {b[1]} px.")
+    if p.get("fondo", "").endswith(".pdf") and ref.get("fondo", "").endswith(".pdf"):
+        a, b = _medida_pdf(os.path.join(carpeta, p["fondo"])), _medida_pdf(os.path.join(ref["_carpeta"], ref["fondo"]))
+        if abs(a[0] - b[0]) > 0.02 * b[0] or abs(a[1] - b[1]) > 0.02 * b[1]:
+            mm = lambda v: f"{v[0] * 25.4 / 72:.0f} x {v[1] * 25.4 / 72:.0f} mm"
+            raise ValueError(f"El archivo no parece de {nombre}: la página mide {mm(a)} y la de {nombre} {mm(b)}.")
+
+
 def actualizar(id_, origen, progreso=print):
-    """Prepara la plantilla id_ desde 'origen', la prueba y la pone en uso.
-    Devuelve un resumen; si algo falla lanza ValueError y deja la que había."""
+    """Prepara la plantilla id_ desde 'origen' (en cartas, uno o varios TIFF), la prueba y la
+    pone en uso. Devuelve un resumen; si algo falla lanza ValueError y deja la que había."""
     from .comprobar import prueba_completa
     from .herramientas import preparar_plantillas
     if id_ not in ACTUALIZABLES:
         raise ValueError(f"La plantilla {id_} no se puede actualizar desde aquí.")
-    if origen.lower().endswith(".indd"):
+    origenes = [origen] if isinstance(origen, str) else list(origen)
+    if not origenes:
+        raise ValueError("No se ha elegido ningún archivo.")
+    if len(origenes) > 1 and id_ != "cartas":
+        raise ValueError("Elige un solo archivo.")
+    if any(o.lower().endswith(".indd") for o in origenes):
         raise ValueError(ACTUALIZABLES[id_][2])
+    for o in origenes:
+        ext = os.path.splitext(o)[1].lower()
+        if ext not in EXTENSIONES[id_]:
+            raise ValueError(f"«{os.path.basename(o)}» no es un archivo de {ACTUALIZABLES[id_][0].lower()}: "
+                             f"tiene que ser {ACTUALIZABLES[id_][1]}. {ACTUALIZABLES[id_][2]}")
+    for o in origenes:
+        if not os.path.isfile(o):
+            raise ValueError(f"No se encuentra el archivo «{os.path.basename(o)}».")
+        if os.path.getsize(o) < 1024:
+            raise ValueError(f"«{os.path.basename(o)}» está vacío o no se ha copiado entero.")
     base = productos.carpeta_plantillas_usuario()
+    os.makedirs(base, exist_ok=True)
     nueva, final, anterior = (os.path.join(base, n) for n in (f"_nueva_{id_}", id_, f"_anterior_{id_}"))
     for c in (nueva, anterior):
         shutil.rmtree(c, ignore_errors=True)
+    # en básquet, la primera vez se toman las medidas de referencia de la de fútbol del programa
+    vieja = productos.cargar_plantilla(id_) if productos.disponible(id_) else productos.plantilla_fabrica(id_)
     progreso("Convirtiendo la plantilla...")
+    claves, avisos_prep = [None], []
     try:
-        preparar_plantillas.preparar(id_, origen, nueva)
+        if id_ == "cartas":
+            claves, avisos_prep = _preparar_cartas(origenes, nueva, vieja, progreso)
+        else:
+            preparar_plantillas.preparar(id_, origenes[0], nueva)
     except Exception as e:
         shutil.rmtree(nueva, ignore_errors=True)
         raise ValueError(f"No se ha podido convertir: {e}") from e
-    vieja = productos.cargar_plantilla(id_)
     with open(os.path.join(nueva, "plantilla.json"), encoding="utf-8") as f:
         p = json.load(f)
+    try:
+        _misma_medida(id_, p, nueva)
+    except ValueError:
+        shutil.rmtree(nueva, ignore_errors=True)
+        raise
     # el jugador sale como en la plantilla de antes (después se puede cambiar)
     p["encuadre"] = vieja["encuadre"]
+    from . import deporte
+    medido = None
+    if not deporte.es_futbol() and id_ in ("15x20", "pared") and not productos.disponible(id_):
+        # básquet, la primera vez: como el jugador de ejemplo de la propia plantilla (con su pelota)
+        medido = encuadre_del_ejemplo(origenes[0])
+        if medido:
+            p["encuadre"] = medido
     p["revision"] = productos.REVISION.get(id_, 0)
-    if id_ == "cartas" and vieja.get("variantes"):
-        # los colores de los otros clubs siguen con la carta nueva
-        # (las que vienen con el programa se añaden solas al abrirla: no se copian)
-        p["variantes"] = {k: v for k, v in vieja["variantes"].items() if "_ruta" not in v}
-        if os.path.isdir(os.path.join(vieja["_carpeta"], "variantes")):
-            shutil.copytree(os.path.join(vieja["_carpeta"], "variantes"), os.path.join(nueva, "variantes"),
-                            dirs_exist_ok=True)
     with open(os.path.join(nueva, "plantilla.json"), "w", encoding="utf-8") as f:
         json.dump(p, f, ensure_ascii=False, indent=2)
     # se pone en uso y se prueba; si falla se vuelve a la de antes
     if os.path.exists(final):
         os.replace(final, anterior)
     os.replace(nueva, final)
+    from . import deporte
+    deporte.limpiar()                    # que nada use lo leído de la plantilla de antes
     progreso("Probando la plantilla nueva con figuras dibujadas...")
     carpeta_prueba = tempfile.mkdtemp(prefix="publifoto_plantilla_")
     try:
-        bien = prueba_completa(carpeta_prueba, jugadores=3, entrenadores=1, productos=[id_])
+        # en cartas, con la del primer equipo actualizado; las otras, que se puedan abrir
+        bien = prueba_completa(carpeta_prueba, jugadores=3, entrenadores=1, productos=[id_],
+                               carta=claves[0] if id_ == "cartas" else None)
+        if bien and id_ == "cartas":
+            from . import cartas
+            nueva_p = productos.cargar_plantilla("cartas")
+            for k in claves[1:]:
+                cartas.fondo_club(nueva_p, k)
     except Exception as e:
         bien = False
         progreso(f"  error: {e}")
@@ -129,17 +242,136 @@ def actualizar(id_, origen, progreso=print):
         shutil.rmtree(final, ignore_errors=True)
         if os.path.exists(anterior):
             os.replace(anterior, final)
+        deporte.limpiar()
         shutil.rmtree(carpeta_prueba, ignore_errors=True)
         raise ValueError("La plantilla nueva no genera bien el producto: se sigue usando la anterior.")
     with open(os.path.join(final, "actualizada.json"), "w", encoding="utf-8") as f:
-        json.dump({"archivo": os.path.basename(origen), "fecha": datetime.date.today().strftime("%d/%m/%Y")},
-                  f, ensure_ascii=False)
+        json.dump({"archivo": ", ".join(os.path.basename(o) for o in origenes),
+                   "fecha": datetime.date.today().strftime("%d/%m/%Y")}, f, ensure_ascii=False)
     shutil.rmtree(anterior, ignore_errors=True)
-    avisos = []
+    avisos = list(avisos_prep)
+    if medido:
+        avisos.append(f"Encuadre tomado del jugador de ejemplo de la plantilla: pelo al {medido['margen']:.0%} "
+                      f"de arriba y {medido['alto_rel']:.1f} cabezas de alto.")
+    if id_ == "cartas":
+        from .cartas import colores
+        nombres = dict(colores(productos.cargar_plantilla("cartas")))
+        avisos.insert(0, "Cartas actualizadas: " + ", ".join(nombres.get(k, str(k)) for k in claves) + ".")
     if vieja.get("huecos") and p.get("huecos") and len(vieja["huecos"]) != len(p["huecos"]):
         avisos.append(f"Antes había {len(vieja['huecos'])} huecos y ahora {len(p['huecos'])}.")
     vista = _vista_previa(carpeta_prueba)
     return {"id": id_, "resumen": _resumen(p), "avisos": avisos, "vista": vista, "carpeta_prueba": carpeta_prueba}
+
+
+def encuadre_del_ejemplo(origen):
+    """El encuadre del jugador de ejemplo que trae la plantilla (la imagen ya montada del TIFF):
+    a qué altura le queda el pelo, cuántas cabezas de alto tiene el hueco y dónde está el centro.
+    None si no hay un jugador solo claro o las medidas no son razonables."""
+    import tempfile
+    from PIL import Image
+    from .analisis import analizar
+    from .marcas import medir
+    from .revision import corregir_puntos
+    try:
+        im = Image.open(origen)
+        im.load()
+        im = im.convert("RGB")
+    except Exception:
+        return None
+    im.thumbnail((2000, 2000))
+    ruta = os.path.join(tempfile.mkdtemp(prefix="publifoto_ejemplo_"), "ejemplo.jpg")
+    try:
+        im.save(ruta, quality=95)
+        p = analizar(ruta, cache=False)
+        m = medir(ruta, cache=False)
+        if not m.cara or m.caras > 1:
+            return None
+        q, _ = corregir_puntos(p, m)
+        enc = {"margen": round(float(q.cabeza), 4), "alto_rel": round(float(1 / q.alto_cabeza), 3),
+               "centro": round(float(0.5 - (q.cara_x + q.cuerpo_x) / 2), 4), "referencia": "mixto"}
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(os.path.dirname(ruta), ignore_errors=True)
+    if not (0.02 <= enc["margen"] <= 0.25 and 2.5 <= enc["alto_rel"] <= 8 and abs(enc["centro"]) <= 0.2):
+        return None
+    return enc
+
+
+def reconocer(archivo):
+    """¿De qué producto es este archivo? (para subir varios a la vez sin decir cuál es cuál).
+    Devuelve (id del producto o None, explicación)."""
+    ext = os.path.splitext(archivo)[1].lower()
+    nombre = os.path.basename(archivo)
+    if ext == ".indd":
+        return None, ACTUALIZABLES["sobremesa"][2]
+    if ext == ".ai":
+        return "imanes", "Illustrator: imanes"
+    if ext == ".pdf":
+        try:
+            a = _medida_pdf(archivo)
+        except Exception as e:
+            return None, f"no se puede abrir el PDF ({e})"
+        mejor = None
+        for id_ in ("sobremesa", "imanes"):
+            ref = productos.plantilla_fabrica(id_)
+            b = _medida_pdf(os.path.join(ref["_carpeta"], ref["fondo"]))
+            dif = abs(a[0] - b[0]) / b[0] + abs(a[1] - b[1]) / b[1]
+            if dif < 0.04 and (mejor is None or dif < mejor[1]):
+                mejor = (id_, dif)
+        if mejor:
+            return mejor[0], f"PDF del tamaño de {ACTUALIZABLES[mejor[0]][0].lower()}"
+        return None, "PDF de una medida que no es la de ningún producto"
+    if ext in (".tif", ".tiff"):
+        try:
+            from .herramientas.tiff_capas import leer_capas
+            (W, H), _, capas = leer_capas(archivo, cargar_pixeles=False)
+        except Exception as e:
+            return None, f"no se puede leer el TIFF ({e})"
+        nombres = " ".join(c["nombre"].lower() for c in capas)
+        if "place your image" in nombres:
+            return "cartas", "TIFF con «Place Your Image Here»: carta"
+        mejor = None
+        for id_ in ("15x20", "pared", "cartas"):
+            b = productos.plantilla_fabrica(id_)["lienzo"]
+            dif = abs(W - b[0]) / b[0] + abs(H - b[1]) / b[1]
+            if dif < 0.04 and (mejor is None or dif < mejor[1]):
+                mejor = (id_, dif)
+        if mejor:
+            return mejor[0], f"TIFF de {W} x {H} px: {ACTUALIZABLES[mejor[0]][0].lower()}"
+        if abs(W / H - 1772 / 1181) < 0.02:
+            return None, ("imanes rectangulares: no hace falta subir la plantilla, los dibuja el programa (el color "
+                          "de la franja se elige en «Club»)")
+        if W > H:
+            return None, "foto de equipo: el programa todavía no hace este producto"
+        return None, f"TIFF de {W} x {H} px, que no es la medida de ningún producto"
+    return None, f"«{nombre}»: tipo de archivo que no es de ninguna plantilla"
+
+
+def actualizar_varios(archivos, progreso=print):
+    """Sube varias plantillas a la vez: cada archivo a su producto (reconocer). Cada una se
+    prueba y se pone en uso por separado: si una falla, las otras siguen y la que falla deja
+    la que había. Devuelve [(archivos, producto o None, bien, texto)]."""
+    por_producto, salida = {}, []
+    for a in archivos:
+        id_, por_que = reconocer(a)
+        if id_ is None:
+            salida.append(([a], None, False, por_que))
+        else:
+            por_producto.setdefault(id_, []).append(a)
+    for id_, lista in por_producto.items():
+        nombre = ACTUALIZABLES[id_][0]
+        if id_ != "cartas" and len(lista) > 1:
+            salida.append((lista, id_, False, f"hay {len(lista)} archivos de {nombre.lower()}: sube solo uno"))
+            continue
+        progreso(f"{nombre}: subiendo {', '.join(os.path.basename(x) for x in lista)}...")
+        try:
+            r = actualizar(id_, lista if id_ == "cartas" else lista[0], progreso)
+            shutil.rmtree(r.get("carpeta_prueba") or "", ignore_errors=True)
+            salida.append((lista, id_, True, r["resumen"] + (" · " + " · ".join(r["avisos"]) if r["avisos"] else "")))
+        except Exception as e:
+            salida.append((lista, id_, False, str(e)))
+    return salida
 
 
 def _vista_previa(carpeta):
@@ -165,5 +397,7 @@ def _vista_previa(carpeta):
 
 
 def restaurar(id_):
-    """Vuelve a la plantilla que viene con el programa."""
+    """Vuelve a la plantilla que viene con el programa (en básquet, quita la subida)."""
+    from . import deporte
     shutil.rmtree(os.path.join(productos.carpeta_plantillas_usuario(), id_), ignore_errors=True)
+    deporte.limpiar()

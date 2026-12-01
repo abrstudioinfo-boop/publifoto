@@ -25,6 +25,8 @@ ROSA_TEXTO = "#C8006F"    # rosa para letras sobre blanco (se lee mejor)
 VERDE = "#0E9F66"
 AMBAR = "#C27400"
 ROJO = "#D6264A"
+ZONA_ACTIVA = "#FFE6F2"   # zona de arrastre con algo encima
+BORDE_ZONA = "rgba(230,0,127,0.40)"
 
 SANS = "Inter Tight"
 SERIF = "Instrument Serif"
@@ -138,6 +140,11 @@ def aplicar(app):
     pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(APAGADO))
     app.setPalette(pal)
     app.setStyleSheet(QSS)
+
+
+def rgb(color):
+    """«#RRGGBB» -> (r, g, b)."""
+    return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
 
 
 def rol(w, nombre):

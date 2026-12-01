@@ -21,8 +21,9 @@ def comprobar():
 
     print("Publifoto: comprobando la instalación")
     plantillas = productos.lista_plantillas()
-    paso(f"plantillas ({len(plantillas)})", lambda: None if len(plantillas) == 6 else
-         (_ for _ in ()).throw(RuntimeError("deberían ser 6")))
+    todas = productos.ids_productos()
+    paso(f"plantillas ({len(plantillas)})", lambda: None if len(plantillas) == len(todas) else
+         (_ for _ in ()).throw(RuntimeError(f"deberían ser {len(todas)}")))
     letras = {}
     for p in plantillas:
         for t in p.get("textos", []):
@@ -169,7 +170,8 @@ def prueba_completa(salida, jugadores=7, entrenadores=1, escudo=None, club="CLUB
         carta = next(iter(sorted(motor.productos.cargar_plantilla("cartas").get("variantes", {}))), None)
     t = motor.Trabajo(equipo="PRUEBA", carpeta_fotos=fotos, carpeta_salida=salida,
                       carpeta_recortes=recortes, escudo=escudo, club=club, carta=carta or None,
-                      productos=productos or ["cartas", "15x20", "imanes", "llaveros", "pared", "sobremesa"])
+                      productos=productos or ["cartas", "15x20", "imanes", "imanes_rect", "llaveros", "pared",
+                                                         "sobremesa"])
     motor.preparar(t, progreso=lambda *a: None)
     vistos = sum(1 for a in t.avisos if a.revisor == "calidad" and "nadie" in a.texto)
     print(f"  análisis hecho: {len(t.jugadores)} fotos ({vistos} sin silueta en el dibujo)")

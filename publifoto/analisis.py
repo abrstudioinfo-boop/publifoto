@@ -39,6 +39,8 @@ class Puntos:
     cuerpo_x: float       # centro del tronco
     pies: float           # y más baja de la silueta
     gris: float           # proporción de ropa gris (entrenadores)
+    grupo: dict = None    # fotos de dos: los dos juntos (grupo.py); None = un jugador
+    pelotas: list = None  # básquet: [[cx, cy, r], ...] (pelota.py); None = sin pelota
 
     @property
     def alto_cabeza(self):
@@ -94,6 +96,15 @@ def girar(im, angulo):
     borde = cv2.BORDER_CONSTANT if im.mode == "RGBA" else cv2.BORDER_REFLECT
     r = cv2.warpAffine(a, M, (W, H), flags=cv2.INTER_CUBIC, borderMode=borde, borderValue=0)
     return Image.fromarray(r, im.mode)
+
+
+def silueta(ruta, angulo=0.0):
+    """Silueta de las personas (bool, lado largo 1024 px), girada 'angulo' grados."""
+    ruta_png = _ruta_cache(ruta)[:-5] + ".png"
+    if not os.path.exists(ruta_png):
+        analizar(ruta)
+    m = Image.open(ruta_png).convert("L")
+    return np.asarray(girar(m, angulo) if angulo else m) > 127
 
 
 def girada(ruta, p, angulo):

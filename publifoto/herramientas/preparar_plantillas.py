@@ -97,7 +97,7 @@ def _cmyk_de(r, g, b):
 def _vectores_a_cmyk(d):
     """Pasa a CMYK los colores RGB del diseño vectorial (rellenos, trazos) de la página:
     «/CS0 cs r g b scn» y «r g b rg» pasan a «c m y k k». Solo si todos los espacios de
-    color de la página son RGB; si no, no se toca nada."""
+    color de la página son RGB; si ya trae CMYK, no se toca nada."""
     pg = d[0]
     recursos = d.xref_get_key(pg.xref, "Resources/ColorSpace")
     nombres = re.findall(r"/(\w+) (\d+) 0 R", recursos[1]) if recursos[0] == "dict" else []
@@ -106,7 +106,9 @@ def _vectores_a_cmyk(d):
         n = re.search(r"/N (\d)", d.xref_object(int(re.search(r"(\d+) 0 R", icc).group(1)), compressed=True)) \
             if "ICCBased" in icc else None
         if "DeviceRGB" not in icc and not (n and n.group(1) == "3"):
-            raise ValueError("La plantilla tiene colores que no son RGB: no se convierten.")
+            # ya trae colores de imprenta (CMYK): se deja tal cual (cambiar los RGB sueltos
+            # podría tocar por error números de los colores CMYK)
+            return
     num = r"(-?\d*\.?\d+)"
     patron = re.compile(rf"(?:/\w+\s+(cs|CS)\s+)?{num}\s+{num}\s+{num}\s+(scn|SCN|sc|SC|rg|RG)(?=[\s/\[]|$)")
 
@@ -215,11 +217,43 @@ def _dentro(a, b):
     return ancho * alto / ((a[2] - a[0]) * (a[3] - a[1])) if ancho > 0 and alto > 0 else 0.0
 
 
-def _club_y_temporada(quitados):
+def _textos_imanes(origen):
+    """Los textos de ejemplo de la plantilla de imanes, sea del deporte que sea: el del equipo
+    (el único texto horizontal, «S10 A» en la de fútbol), el del club y el de la temporada
+    (los de la franja negra, de abajo arriba; la temporada es «26/27»)."""
+    import collections
+    d = fitz.open(origen)
+    if not len(d):
+        raise ValueError("El archivo de los imanes no tiene ninguna página.")
+    horiz, vert = collections.Counter(), collections.Counter()
+    for b in d[0].get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            for sp in l["spans"]:
+                t = sp["text"].strip()
+                if t:
+                    (horiz if abs(l["dir"][0]) > 0.5 else vert)[t] += 1
+    if "S10 A" in horiz:
+        equipo = "S10 A"
+    elif len(horiz) == 1:
+        equipo = next(iter(horiz))
+    elif not horiz:
+        raise ValueError("No se encuentra el nombre del equipo de ejemplo (en la de fútbol, «S10 A») en la "
+                         "plantilla de imanes. Tiene que estar escrito como texto (no convertido en trazos).")
+    else:
+        raise ValueError("Hay varios textos que podrían ser el nombre del equipo de ejemplo: "
+                         + ", ".join(f"«{t}»" for t in horiz) + ". Deja solo uno (por ejemplo «S10 A»).")
+    temporada = next((t for t in vert if re.fullmatch(r"\d{2}\s*/\s*\d{2}", t)), None)
+    club = next((t for t, _ in vert.most_common() if t != temporada), None)
+    return equipo, club, temporada
+
+
+def _club_y_temporada(quitados, club="C.F. AMPOSTA", temporada="26/27"):
     """Los textos del club y de la temporada de cada imán (de abajo arriba, en la
     franja negra) pasan a ser {CLUB} y {TEMPORADA}: se cambian en cada equipo."""
     textos = []
-    for buscado, clave in (("C.F. AMPOSTA", "{CLUB}"), ("26/27", "{TEMPORADA}")):
+    for buscado, clave in ((club, "{CLUB}"), (temporada, "{TEMPORADA}")):
+        if not buscado:
+            continue
         for s, direccion in quitados.get(buscado, []):
             x0, y0, x1, y1 = s["bbox"]
             if abs(direccion[0]) > 0.5:   # texto horizontal: no es el de la franja
@@ -237,11 +271,12 @@ def imanes(origen, carpeta=None):
     se guarda la plantilla (por defecto, dentro del programa)."""
     id_ = "imanes"
     carpeta = carpeta or os.path.join(DESTINO, id_)
+    equipo, club, temporada = _textos_imanes(origen)
     d, fotos, quitados = _pdf_sin_fotos(origen, 0, lambda i: i["width"] > 1000,
-                                        texto_quitar=("S10 A", "C.F. AMPOSTA", "26/27"))
-    if "S10 A" not in quitados:
-        raise ValueError("No se encuentra el nombre del equipo de ejemplo («S10 A») en la plantilla.")
-    texto = quitados["S10 A"][0][0]
+                                        texto_quitar=tuple(t for t in (equipo, club, temporada) if t))
+    if equipo not in quitados:
+        raise ValueError(f"No se encuentra el nombre del equipo de ejemplo («{equipo}») en la plantilla.")
+    texto = quitados[equipo][0][0]
     pg = d[0]
     clips = []
     for dr in pg.get_drawings(extended=True):
@@ -278,7 +313,7 @@ def imanes(origen, carpeta=None):
         "encuadre": {"margen": 0.216, "alto_rel": 5.36, "centro": -0.033, "referencia": "mixto"},
         "textos": [{"texto": "{EQUIPO}", "centro_x": round((x0 + x1) / 2, 2) + 3.7, "base_y": round(texto["origin"][1], 2),
                     "tam": texto["size"], "fuente": "SourceSans3-Regular.ttf", "color": [0, 0, 0, 1]}]
-                  + _club_y_temporada(quitados),
+                  + _club_y_temporada(quitados, club, temporada),
         "impresion": ["pdf"], "editable": "ai", "archivo": "IMANES {EQUIPO}",
         "excluir": ["entrenador", "equipo"],
     })
@@ -303,6 +338,9 @@ def sobremesa(origen, carpeta=None):
         r = dr["rect"]
         if r.width > 150 and r.height > 200 and dr.get("color") and dr["type"] == "s":
             marcos.append({"rect": [round(v, 2) for v in r], "grosor": dr["width"]})
+    if len(marcos) != 4:
+        raise ValueError(f"Se esperaban 4 marcos rojos para las fotos (dos calendarios, foto arriba y abajo) "
+                         f"y hay {len(marcos)}. ¿Es el PDF del calendario de sobremesa exportado de InDesign?")
     # la foto ocupa exactamente el marco rojo y nunca se sale de él (ni recortada:
     # algunos visores y RIP muestran la imagen entera). Cada calendario lleva al
     # mismo jugador abajo (delantera) y arriba reflejado (trasera, girada 180°).
@@ -316,8 +354,6 @@ def sobremesa(origen, carpeta=None):
             "zona": [round(lado * W / 2, 2), 0, round((lado + 1) * W / 2, 2), round(d[0].rect.height, 2)],
             "huecos": [{"rect": baix["rect"], "espejo_vertical": False, "nombre": "BAIX"},
                        {"rect": dalt["rect"], "espejo_vertical": True, "nombre": "DALT"}]})
-    if len(marcos) != 4:
-        raise ValueError(f"Se esperaban 4 marcos rojos para las fotos y hay {len(marcos)}.")
     os.makedirs(carpeta, exist_ok=True)
     _icc_fogra39(d)
     fondo = os.path.join(carpeta, "fondo.pdf")

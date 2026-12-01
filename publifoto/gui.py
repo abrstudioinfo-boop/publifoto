@@ -1,12 +1,13 @@
 """Ventana del Programa Publifoto (PySide6)."""
 import os
+import re
 import sys
 import traceback
 from dataclasses import replace
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
                                QVBoxLayout, QWidget)
 
-from . import actualizar, cartas, club, encuadre, motor, productos, revision, tema
+from . import actualizar, cartas, club, deporte, encuadre, motor, pelota, productos, revision, tema
 from .tema import rol
 from .analisis import abrir, girar
 
@@ -109,8 +110,9 @@ class ZonaArrastre(QLabel):
     def _estilo(self, activo):
         self.setStyleSheet(
             "QLabel{border:1.5px dashed %s;border-radius:16px;padding:14px;background:%s}"
-            "QLabel:hover{border-color:#E6007F;background:#FFF4F9}"
-            % (("#E6007F", "#FFE6F2") if activo else ("rgba(230,0,127,0.40)", "#FFFFFF")))
+            "QLabel:hover{border-color:%s;background:%s}"
+            % (((tema.ROSA, tema.ZONA_ACTIVA) if activo else (tema.BORDE_ZONA, "#FFFFFF"))
+               + (tema.ROSA, tema.TARJETA_2)))
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -133,12 +135,39 @@ class ZonaArrastre(QLabel):
             self.soltada.emit(ruta)
 
 
+def _tapar_lo_que_no_se_ve(im, zona):
+    """Imanes: oscurece lo que queda fuera del círculo y bajo la franja negra."""
+    W, H = im.size
+    yy, xx = np.mgrid[0:H, 0:W]
+    dentro = np.hypot(xx / W - zona["cx"], (yy / H - zona["cy"]) / zona["aspecto"]) <= zona["r"]
+    a = np.asarray(im.convert("RGB")).astype(np.float32)
+    a[~dentro] *= 0.35
+    franja = dentro & (xx / W < zona["tapa"])
+    a[franja] = a[franja] * 0.15 + 20
+    return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+
+
+def carta_auto_en_cache(j):
+    from . import carta_auto
+    return carta_auto.en_cache(j)
+
+
+# nombres cortos de los productos en sus botones (caben los siete en una fila)
+CORTOS = {"15x20": "15 x 20", "cartas": "Cartas", "imanes": "Imanes redondos", "imanes_rect": "Imanes rectangulares",
+          "llaveros": "Llaveros", "pared": "Calendario de pared", "sobremesa": "Sobremesa"}
+
+
 class Revision(QDialog):
     """Revisión rápida: el programa propone el encuadre y el operario lo corrige."""
 
-    def __init__(self, trabajo, parent=None, producto=None, foto=None):
+    def __init__(self, trabajo, parent=None, producto=None, foto=None, fotos=None, preajustes=False):
+        """fotos: solo estas fotos en la lista (las de grupo, al abrirse sola).
+        preajustes: abierto para guardar los preajustes de encuadre."""
         super().__init__(parent)
-        self.setWindowTitle("Revisión rápida de encuadres")
+        self.setWindowTitle("Preajustes de encuadre · coloca un ejemplo y guárdalo para todos los equipos"
+                            if preajustes else
+                            "Controlador del encuadre · arrastra para mover, rueda para acercar o alejar")
+        self._solo = set(fotos) if fotos else None
         self.resize(1000, 760)
         self.t = trabajo
         self._ir_a = foto
@@ -186,10 +215,41 @@ class Revision(QDialog):
         self.b_piel = QCheckBox("Quitar los granos y rojeces de esta foto")
         self.b_piel.toggled.connect(self.cambiar_piel)
         der.addWidget(self.b_piel)
+        # básquet: marcar la pelota a mano si no se ha encontrado bien
+        fila_pelota = QHBoxLayout()
+        self.b_marcar = QPushButton("Marcar la pelota")
+        self.b_marcar.setCheckable(True)
+        self.b_marcar.setToolTip("Haz clic en el centro de la pelota y arrastra hasta su borde. En una foto de "
+                                 "dos, marca cada pelota.")
+        self.b_marcar.toggled.connect(lambda si: self.vista.setCursor(Qt.CrossCursor if si else Qt.OpenHandCursor))
+        self.b_no_pelota = rol(QPushButton("No hay pelota"), "enlace")
+        self.b_no_pelota.setToolTip("Lo rodeado en naranja no es la pelota (un codo, una camiseta...): se quita")
+        self.b_no_pelota.clicked.connect(self.sin_pelota)
+        self.b_sin_marcas = rol(QPushButton("Volver a la pelota encontrada"), "enlace")
+        self.b_sin_marcas.clicked.connect(self.quitar_marcas)
+        fila_pelota.addWidget(self.b_marcar)
+        fila_pelota.addWidget(self.b_no_pelota)
+        fila_pelota.addWidget(self.b_sin_marcas)
+        fila_pelota.addStretch()
+        der.addLayout(fila_pelota)
+        self._marca = None
+        self._mapa = None
         self.lbl_avisos = QLabel()
         self.lbl_avisos.setWordWrap(True)
         rol(self.lbl_avisos, "aviso")
         der.addWidget(self.lbl_avisos)
+        # preajustes: lo colocado en esta foto pasa a ser como salen todos los equipos
+        pre = QHBoxLayout()
+        self.b_pre = rol(QPushButton(), "primario") if preajustes else QPushButton()
+        self.b_pre.clicked.connect(self.guardar_preajuste)
+        self.b_quitar_pre = QPushButton("Quitar preajuste")
+        self.b_quitar_pre.clicked.connect(self.quitar_preajuste)
+        pre.addWidget(self.b_pre, 1)
+        pre.addWidget(self.b_quitar_pre)
+        der.addLayout(pre)
+        self.lbl_pre = rol(QLabel(), "suave")
+        self.lbl_pre.setWordWrap(True)
+        der.addWidget(self.lbl_pre)
         nota = rol(QLabel("El giro manual endereza al jugador en todos los productos; el encuadre se recalcula "
                           "para que tenga las mismas medidas que los demás."), "suave")
         nota.setWordWrap(True)
@@ -200,6 +260,12 @@ class Revision(QDialog):
         lay.addLayout(der, 2)
         self.producto.currentIndexChanged.connect(self.cambiar_producto)
         self.lista.currentRowChanged.connect(lambda _: self.pintar())
+        # arrastrar la foto con el ratón para colocarla; la rueda acerca y aleja
+        self._arrastre = None
+        self._tam_arrastre = None
+        self.vista.setCursor(Qt.OpenHandCursor)
+        self.vista.setToolTip("Arrastra para mover · rueda para acercar o alejar")
+        self.vista.installEventFilter(self)
         if producto in trabajo.productos:
             self.producto.setCurrentIndex(trabajo.productos.index(producto))
         self.cambiar_producto()
@@ -214,10 +280,12 @@ class Revision(QDialog):
 
     def cambiar_producto(self):
         self.lista.clear()
-        self.jug = motor.jugadores_para(self.t, self.plantilla)
+        self.jug = [j for j in motor.jugadores_para(self.t, self.plantilla)
+                    if self._solo is None or j.id in self._solo]
         fila = 0
         for i, j in enumerate(self.jug):
-            self.lista.addItem(("⚠ " if self.avisos_de(j) else "") + j.nombre)
+            n = len(j.puntos.grupo["cabezas"]) if getattr(j.puntos, "grupo", None) else 0
+            self.lista.addItem(("⚠ " if self.avisos_de(j) else "") + (f"👥{n} " if n else "") + j.nombre)
             if j.id == self._ir_a:
                 fila = i
         if self.jug:
@@ -270,6 +338,160 @@ class Revision(QDialog):
         i = self.lista.currentRow()
         return self.jug[i] if 0 <= i < len(self.jug) else None
 
+    # --- pelota (básquet) ----------------------------------------------------------
+    def marcar_pelota(self, a, b):
+        """Centro de la pelota donde se ha hecho clic y borde donde se ha soltado (en la vista)."""
+        from . import pelota
+        j = self.actual()
+        pm = self.vista.pixmap()
+        if not j or self._mapa is None or pm is None or pm.isNull():
+            return
+        if self.plantilla["id"] == "cartas":
+            QMessageBox.information(self, "Marcar la pelota", "Márcala en otro producto (15x20, pared...): "
+                                    "vale para todos, también para las cartas.")
+            return
+        caja, sx, sy, f, giro = self._mapa
+        ox, oy = (self.vista.width() - pm.width()) / 2, (self.vista.height() - pm.height()) / 2
+        W0, H0 = j.puntos.ancho * f, j.puntos.alto * f
+        cx = (caja.x0 + (a.x() - ox) / sx) / W0
+        cy = (caja.y0 + (a.y() - oy) / sy) / H0
+        r = max(((b.x() - a.x()) ** 2 + (b.y() - a.y()) ** 2) ** 0.5, 8) / sy / H0
+        # en la foto sin girar (las pelotas se guardan así y se giran con la foto)
+        nueva = pelota.girar([[cx, cy, r]], -giro, j.puntos.ancho, j.puntos.alto)[0]
+        bolas = [list(x) for x in pelota.de_jugador(j)]
+        n = len(j.puntos.grupo["cabezas"]) if getattr(j.puntos, "grupo", None) else 1
+        cerca = [k for k, (bx, by, br) in enumerate(bolas)
+                 if ((bx - nueva[0]) * j.puntos.ancho) ** 2 + ((by - nueva[1]) * j.puntos.alto) ** 2
+                 < (1.5 * max(br, nueva[2]) * j.puntos.alto) ** 2]
+        if cerca:
+            bolas[cerca[0]] = nueva          # corrige la que había ahí
+        elif len(bolas) < n:
+            bolas.append(nueva)
+        else:
+            bolas = [nueva] if n == 1 else bolas[1:] + [nueva]
+        j.pelotas_manual = bolas
+        if "pelota" not in j.revisados:
+            j.revisados.append("pelota")
+        self.t.avisos = [x for x in self.t.avisos if not (x.foto == j.id and x.revisor == "pelota")]
+        self.b_marcar.setChecked(False)
+        self.pintar()
+
+    def quitar_marcas(self):
+        j = self.actual()
+        if j and j.pelotas_manual is not None:
+            j.pelotas_manual = None
+            self.pintar()
+
+    def sin_pelota(self):
+        """Lo encontrado no es una pelota: esta foto se encuadra sin pelota."""
+        j = self.actual()
+        if j:
+            j.pelotas_manual = []
+            if "pelota" not in j.revisados:
+                j.revisados.append("pelota")
+            self.t.avisos = [x for x in self.t.avisos if not (x.foto == j.id and x.revisor == "pelota")]
+            self.pintar()
+
+    # --- preajustes -------------------------------------------------------------
+    def _tipo_pre(self, j):
+        return "grupo" if getattr(j.puntos, "grupo", None) else "solo"
+
+    def pintar_preajuste(self, j):
+        from . import preajustes
+        p = self.plantilla
+        tipo = self._tipo_pre(j)
+        quien = "todas las fotos de dos o más" if tipo == "grupo" else "todos los jugadores solos"
+        self.b_pre.setText(f"Guardar como preajuste: {quien} en {p['nombre']}")
+        hay = bool(preajustes.solo(p["id"]) if tipo == "solo" else preajustes.grupo(p["id"]))
+        self.b_quitar_pre.setEnabled(hay)
+        self.lbl_pre.setText(("Hay un preajuste tuyo para " if hay else "Sin preajuste: sale con la regla del "
+                              "programa para ") + f"{quien} en {p['nombre']}.")
+
+    def guardar_preajuste(self):
+        from . import preajustes
+        j = self.actual()
+        if not j:
+            return
+        p = self.plantilla
+        id_ = p["id"]
+        tipo = self._tipo_pre(j)
+        quien = "todas las fotos de dos o más jugadores" if tipo == "grupo" else "todos los jugadores solos"
+        if QMessageBox.question(self, "Preajuste de encuadre",
+                                f"¿Guardar cómo está esta foto como el encuadre de {quien} en {p['nombre']}?\n\n"
+                                "A partir de ahora todos los equipos saldrán así; lo que retoques a mano en "
+                                "una foto va encima.") != QMessageBox.Yes:
+            return
+        aj = self.t.ajustes.get(id_, {}).get(j.id)
+        if tipo == "solo":
+            nuevo = preajustes.componer(preajustes.solo(id_), aj) or {}
+            if (abs(nuevo.get("dx", 0)) < 1e-6 and abs(nuevo.get("dy", 0)) < 1e-6
+                    and abs(nuevo.get("zoom", 1) - 1) < 1e-6):
+                preajustes.quitar("solo", id_)
+            else:
+                preajustes.guardar("solo", id_, {k: round(v, 5) for k, v in nuevo.items()})
+        elif id_ == "cartas":
+            hecho = j.carta or carta_auto_en_cache(j)
+            if not hecho:
+                QMessageBox.information(self, "Preajuste", "El recorte de la carta se hace al generar: genera "
+                                        "las cartas una vez y vuelve a guardar el preajuste.")
+                return
+            rec = Image.open(hecho[0]).convert("RGBA")
+            giro = productos.giro_total(j, p)
+            if giro:
+                rec = girar(rec, giro)
+            preajustes.guardar("grupo", id_, cartas.preajuste_grupo(p, j, rec, aj, self.t.carta))
+        else:
+            enc = encuadre.Encuadre(**p["encuadre"])
+            zona = encuadre.zona(p)
+            pts, _ = productos.puntos_y_giro(j, p)
+            caja = encuadre.calcular(pts, aspecto(p), enc, aj, zona)
+            datos = encuadre.preajuste_grupo(pts, caja, enc, zona)
+            if datos["aire"] is None:
+                QMessageBox.information(self, "Preajuste", "No se ven los jugadores en el recorte.")
+                return
+            preajustes.guardar("grupo", id_, datos)
+        # básquet: el margen de la pelota tal como ha quedado en este ejemplo
+        aire_b = self._aire_pelota(j, p, aj)
+        if aire_b is not None:
+            # el margen es un mínimo: si en el ejemplo la pelota estaba en medio (mucho margen),
+            # no se obliga a todos a alejarse tanto; se guarda como mucho un 12 % (6 % en cartas)
+            tope = 0.06 if id_ == "cartas" else 0.12
+            preajustes.guardar("pelota", id_, round(max(encuadre.AIRE_PELOTA if id_ != "cartas" else 0.02,
+                                                       min(aire_b, tope)), 4))
+        # esta foto ya sale con el preajuste: su retoque se quita
+        self.t.ajustes.get(id_, {}).pop(j.id, None)
+        self.pintar()
+
+    def _aire_pelota(self, j, p, aj):
+        """Margen de la pelota hasta el borde de lo que se ve, como la ha dejado el operario
+        (en fracción del hueco; en las cartas, hasta la línea dorada en fracción de la carta)."""
+        from .grupo import visible
+        pts, giro = productos.puntos_y_giro(j, p)
+        bolas = getattr(pts, "pelotas", None)
+        if not bolas:
+            return None
+        if p["id"] == "cartas":
+            return cartas.aire_pelota(p, j, aj, self.t.carta)
+        zona = encuadre.zona(p)
+        c = encuadre.calcular(pts, aspecto(p), encuadre.Encuadre(**p["encuadre"]), aj, zona)
+        W, H = pts.ancho, pts.alto
+        ancho, alto = c.x1 - c.x0, c.y1 - c.y0
+        aires = []
+        for bx, by, br in bolas:
+            vis = visible(zona, min(1.0, max(0.0, (by * H - c.y0) / alto))) or (0.0, 1.0)
+            aires += [1 - (by * H + br * H - c.y0) / alto,
+                      (bx * W - br * H - c.x0) / ancho - vis[0], vis[1] - (bx * W + br * H - c.x0) / ancho]
+        return max(0.0, min(aires))
+
+    def quitar_preajuste(self):
+        from . import preajustes
+        j = self.actual()
+        if j and QMessageBox.question(self, "Quitar preajuste", "¿Volver al encuadre del programa en "
+                                      f"{self.plantilla['nombre']}?") == QMessageBox.Yes:
+            preajustes.quitar(self._tipo_pre(j), self.plantilla["id"])
+            preajustes.quitar("pelota", self.plantilla["id"])      # y el margen de la pelota
+            self.pintar()
+
     def pintar(self):
         j = self.actual()
         if not j:
@@ -280,6 +502,11 @@ class Revision(QDialog):
             self.lbl_avisos.setText("No hay nadie en este producto." if not self.jug else "")
             return
         p = self.plantilla
+        self.pintar_preajuste(j)
+        basquet = not deporte.es_futbol()
+        self.b_marcar.setVisible(basquet)
+        self.b_no_pelota.setVisible(basquet and bool(pelota.de_jugador(j)))
+        self.b_sin_marcas.setVisible(basquet and getattr(j, "pelotas_manual", None) is not None)
         if p["id"] == "cartas":
             self.pintar_carta(j, p)
             return
@@ -293,7 +520,7 @@ class Revision(QDialog):
             for x, y, r in j.retoque:
                 R = max(6, r * im.width * 2.5)
                 dib.ellipse((x * im.width - R, y * im.height - R, x * im.width + R, y * im.height + R),
-                            outline=(230, 0, 127), width=2)
+                            outline=tema.rgb(tema.ROSA), width=2)
         enc = encuadre.Encuadre(**p["encuadre"])
         ar = aspecto(p)
         puntos, giro = productos.puntos_y_giro(j, p)
@@ -313,7 +540,7 @@ class Revision(QDialog):
         self.b_piel.setText(f"Quitar {'el grano o rojez' if n == 1 else f'los {n} granos o rojeces'} de esta foto")
         self.b_piel.blockSignals(False)
         self.lbl_avisos.setText("\n".join("⚠ " + a.texto for a in self.avisos_de(j)))
-        caja = encuadre.calcular(puntos, ar, enc, self.t.ajustes.get(p["id"], {}).get(j.id))
+        caja = encuadre.calcular(puntos, ar, enc, self.t.ajustes.get(p["id"], {}).get(j.id), encuadre.zona(p))
         caja = encuadre.Caja(caja.x0 * f, caja.y0 * f, caja.x1 * f, caja.y1 * f)
         alto = 600
         vista = encuadre.recortar(im, caja, (int(alto * ar), alto))
@@ -321,6 +548,22 @@ class Revision(QDialog):
             fondo = Image.new("RGBA", vista.size, (243, 237, 241, 255))
             fondo.alpha_composite(vista)
             vista = fondo
+        zona = encuadre.zona(p)
+        if "r" in zona:
+            vista = _tapar_lo_que_no_se_ve(vista, zona)
+        # básquet: la pelota que cuenta para el encuadre, rodeada en naranja
+        sx, sy = vista.width / (caja.x1 - caja.x0), vista.height / (caja.y1 - caja.y0)
+        self._mapa = (caja, sx, sy, f, giro)
+        bolas = getattr(puntos, "pelotas", None) or []
+        if bolas:
+            vista = vista.convert("RGB")
+            dib = ImageDraw.Draw(vista)
+            W0, H0 = j.puntos.ancho * f, j.puntos.alto * f
+            for bx, by, br in bolas:
+                x, y, r = (bx * W0 - caja.x0) * sx, (by * H0 - caja.y0) * sy, br * H0 * sy
+                dib.ellipse((x - r, y - r, x + r, y + r), outline=(255, 140, 0), width=3)
+        # el arrastre se mide en fracciones de lo que se ve (el hueco entero)
+        self._tam_arrastre = vista.size
         self.vista.setPixmap(a_pixmap(vista))
 
     def pintar_carta(self, j, p):
@@ -345,6 +588,9 @@ class Revision(QDialog):
             return
         png, med = hecho
         self.lbl_avisos.setText("\n".join(avisos))
+        if (getattr(j.puntos, "grupo", None) or pelota.de_jugador(j)) and not productos.giro_total(j, p):
+            # foto de dos o con pelota: su sitio depende de lo que la carta elegida pone encima
+            _, med = cartas.colocacion(p, j, Image.open(png).convert("RGBA"), med, self.t.carta)
         im = miniatura(png)
         f = im.width / j.puntos.ancho
         col = p.get("colocacion", carta_auto.COLOCACION)
@@ -354,7 +600,9 @@ class Revision(QDialog):
         col_v = dict(col, caja=[0, 0, int((x1 - x0) * red), int((y1 - y0) * red)],
                      centro=(col["centro"] - x0) * red, pelo=(col["pelo"] - y0) * red)
         med_v = dict(med, s=med["s"] * red / f, mid=med["mid"] * f, top=med["top"] * f)
-        vista = carta_auto.colocar(im, med_v, col_v, self.t.ajustes.get(p["id"], {}).get(j.id))
+        vista = carta_auto.colocar(im, med_v, col_v,
+                                   cartas.ajuste_carta(j, self.t.ajustes.get(p["id"], {}).get(j.id)))
+        self._tam_arrastre = vista.size
         fondo = self._fondo_carta(p, col, red, vista.size)
         fondo.alpha_composite(vista)
         self.vista.setPixmap(a_pixmap(fondo))
@@ -372,6 +620,53 @@ class Revision(QDialog):
                 im = Image.new("RGBA", tam, (243, 237, 241, 255))
             self._fondo_carta_clave, self._fondo_carta_im = clave, im
         return self._fondo_carta_im.copy()
+
+    def eventFilter(self, obj, e):
+        from PySide6.QtCore import QEvent
+        if obj is self.vista and self.b_marcar.isChecked():
+            t = e.type()
+            if t == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
+                self._marca = (e.position(), e.position())
+                return True
+            if t == QEvent.MouseMove and self._marca is not None:
+                self._marca = (self._marca[0], e.position())
+                return True
+            if t == QEvent.MouseButtonRelease and self._marca is not None:
+                a, b = self._marca
+                self._marca = None
+                self.marcar_pelota(a, b)
+                return True
+            return super().eventFilter(obj, e)
+        if obj is self.vista:
+            t = e.type()
+            if t == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
+                self._arrastre = e.position()
+                self.vista.setCursor(Qt.ClosedHandCursor)
+                return True
+            if t == QEvent.MouseMove and self._arrastre is not None:
+                pm = self.vista.pixmap()
+                if pm is not None and not pm.isNull() and pm.width():
+                    d = e.position() - self._arrastre
+                    # lo arrastrado va con la mano: la ventana del recorte se mueve al revés
+                    w, h = self._tam_arrastre or (pm.width(), pm.height())
+                    if abs(d.x()) + abs(d.y()) >= 2:
+                        self._arrastre = e.position()
+                        self.mover(d.x() / w, d.y() / h, 1)
+                return True
+            if t == QEvent.MouseButtonRelease and self._arrastre is not None:
+                self._arrastre = None
+                self.vista.setCursor(Qt.OpenHandCursor)
+                return True
+        return super().eventFilter(obj, e)
+
+    def done(self, r):
+        # los encuadres hechos a mano quedan como ejemplos para afinar el automático
+        try:
+            from . import ejemplos
+            ejemplos.guardar(self.t)
+        except Exception:
+            traceback.print_exc()
+        super().done(r)
 
     def keyPressEvent(self, e):
         teclas = {Qt.Key_Up: (0, 0.01, 1), Qt.Key_Down: (0, -0.01, 1), Qt.Key_Left: (0.01, 0, 1),
@@ -553,53 +848,57 @@ class Ventana(QMainWindow):
         self.resize(1240, 880)
         self.setMinimumSize(1020, 720)
         self.ajustes_app = QSettings("Publifoto", "Programa")
+        # el deporte con el que se abrió la última vez (cada uno con sus plantillas)
+        try:
+            deporte.poner(self.ajustes_app.value("deporte", "futbol") or "futbol")
+        except ValueError:
+            deporte.poner("futbol")
         self.trabajo = None
         self.hilo = None
         self.desde_proyecto = False
-        central = tema.Fondo()
-        self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
-        lay.setContentsMargins(28, 18, 28, 18)
-        lay.setSpacing(14)
+        self._crear()
+        self._montar()
+        self.pintar_logos(self.ajustes_app.value(self._clave_escudo(), ""))
+        self._poner_carta(self._carta_de_escudo())
+        self.combo_escudo.currentIndexChanged.connect(self.escudo_cambiado)
+        self.combo_carta.currentIndexChanged.connect(self.carta_cambiada)
+        self.b_registro.toggled.connect(self.registro.setVisible)
+        self.activar(False)
+        self.actualizar_salida()
+        self.refrescar_deporte()
 
-        # cabecera: nombre, qué es y si está trabajando
-        cab = QHBoxLayout()
-        cab.addWidget(tema.logo())
-        cab.addSpacing(16)
-        cab.addWidget(tema.ceja("[ fútbol ]  fotos de equipo a productos"), 0, Qt.AlignVCenter)
-        cab.addStretch()
-        b_abrir = rol(QPushButton("Abrir proyecto…"), "enlace")
-        b_abrir.clicked.connect(self.abrir_proyecto)
-        b_plantillas = QPushButton("Plantillas…")
-        b_plantillas.setToolTip("Actualizar una plantilla con el archivo de un año nuevo o cambiar su encuadre")
-        b_plantillas.clicked.connect(self.dialogo_plantillas)
+    def _crear(self):
+        """Los controles de la ventana con sus acciones (la colocación va en _montar, que la
+        interfaz nueva cambia sin tocar nada de lo que hacen)."""
+        self.b_abrir = rol(QPushButton("Abrir proyecto…"), "enlace")
+        self.b_abrir.clicked.connect(self.abrir_proyecto)
+        self.b_plantillas = QPushButton("Plantillas…")
+        self.b_plantillas.setToolTip("Actualizar o subir las plantillas (las de básquet se suben aquí) o cambiar su encuadre")
+        self.b_plantillas.clicked.connect(self.dialogo_plantillas)
+        # fútbol o básquet: cada uno con sus plantillas y sus preajustes de encuadre
+        from PySide6.QtWidgets import QButtonGroup
+        self.grupo_deporte = QButtonGroup(self)
+        self.grupo_deporte.setExclusive(True)
+        self.b_deportes = {}
+        for d, texto in deporte.DEPORTES.items():
+            b = rol(QCheckBox(texto), "pastilla")
+            b.setCursor(Qt.PointingHandCursor)
+            self.grupo_deporte.addButton(b)
+            self.b_deportes[d] = b
+            b.clicked.connect(lambda _=False, d=d: self.cambiar_deporte(d))
+        self.ceja_deporte = tema.ceja("")
         self.pastilla = rol(QLabel(), "estado")
-        for w in (b_abrir, b_plantillas, self.pastilla):
-            cab.addWidget(w, 0, Qt.AlignVCenter)
-        lay.addLayout(cab)
 
-        # 01 fotos y 02 club
-        fila = QHBoxLayout()
-        fila.setSpacing(14)
-        t1, v1 = tema.tarjeta("Fotos del equipo", 1)
-        zonas = QHBoxLayout()
-        zonas.setSpacing(12)
+        # fotos
         self.zona = ZonaArrastre("Carpeta ARREGLADAS", "Arrástrala aquí o haz clic para elegirla")
         self.zona.soltada.connect(self.cargar_fotos)
         self.zona_rec = ZonaArrastre("Carpeta RECORTADAS (opcional)",
                                      "Las cartas se recortan solas · si tienes PNG sin fondo, arrástralos aquí")
         self.zona_rec.soltada.connect(self.cargar_recortes)
-        zonas.addWidget(self.zona, 3)
-        zonas.addWidget(self.zona_rec, 2)
-        v1.addLayout(zonas)
         self.info = rol(QLabel("Todavía no hay ningún equipo cargado."), "suave")
-        v1.addWidget(self.info)
-        fila.addWidget(t1, 3)
 
         # escudo y nombre del club: cambian en 15 x 20, calendarios, imanes y cartas; el
         # color de las cartas se elige solo con el escudo (y se puede cambiar)
-        t2, v2 = tema.tarjeta("Club", 2)
-        f_escudo = QHBoxLayout()
         self.vista_escudo = QLabel()
         self.vista_escudo.setFixedSize(52, 52)
         self.vista_escudo.setAlignment(Qt.AlignCenter)
@@ -607,91 +906,70 @@ class Ventana(QMainWindow):
                                         "border-radius:14px")
         self.combo_escudo = QComboBox()
         self.combo_escudo.setMinimumWidth(200)
-        b_logos = rol(QPushButton("+ Añadir logos"), "enlace")
-        b_logos.setToolTip("Elige una carpeta con los escudos de los clubs: el nombre de cada archivo es el del club.")
-        b_logos.clicked.connect(self.anadir_logos)
-        col = QVBoxLayout()
-        col.setSpacing(4)
-        col.addWidget(self.combo_escudo)
-        col.addWidget(b_logos, 0, Qt.AlignLeft)
-        f_escudo.addWidget(self.vista_escudo, 0, Qt.AlignTop)
-        f_escudo.addLayout(col, 1)
-        v2.addLayout(f_escudo)
+        self.b_logos = rol(QPushButton("+ Añadir logos"), "enlace")
+        self.b_logos.setToolTip("Elige una carpeta con los escudos de los clubs: el nombre de cada archivo es el del club.")
+        self.b_logos.clicked.connect(self.anadir_logos)
         self.txt_club = QLineEdit()
         self.txt_club.setPlaceholderText("C.F. AMPOSTA")
         self.txt_club.setToolTip("Nombre del club en la franja de los imanes (las cartas llevan el de su plantilla)")
         self.txt_temporada = QLineEdit(club.temporada_actual())
         self.txt_temporada.setFixedWidth(76)
+        # imanes rectangulares: el color de la franja de cada equipo (código exacto) y de las letras
+        self.txt_color = QLineEdit()
+        self.txt_color.setPlaceholderText("#72B9E1")
+        self.txt_color.setFixedWidth(96)
+        self.txt_color.setToolTip("Color de la franja de los imanes rectangulares: escribe el código exacto "
+                                  "(#RRGGBB) o elígelo con el cuadrado")
+        self.b_color = QPushButton()
+        self.b_color.setFixedSize(34, 30)
+        self.b_color.setToolTip("Elegir el color de la franja")
+        self.txt_letras = QLineEdit()
+        self.txt_letras.setPlaceholderText("auto")
+        self.txt_letras.setFixedWidth(96)
+        self.txt_letras.setToolTip("Color de las letras de la franja (vacío: oscuras o blancas según la franja)")
+        self.b_letras = QPushButton()
+        self.b_letras.setFixedSize(34, 30)
+        self.b_letras.setToolTip("Elegir el color de las letras")
+        self.b_color.clicked.connect(lambda: self.elegir_color(self.txt_color))
+        self.b_letras.clicked.connect(lambda: self.elegir_color(self.txt_letras))
+        self.txt_color.textChanged.connect(self.color_cambiado)
+        self.txt_letras.textChanged.connect(self.color_cambiado)
         self.combo_carta = SinRueda()
         self.combo_carta.setToolTip("La plantilla de carta de cada equipo, con su color, su escudo y su nombre "
                                     "ya puestos. Se elige sola con el escudo del club y se puede cambiar aquí.")
-        self.plantilla_cartas = productos.cargar_plantilla("cartas")
-        for clave, nombre in cartas.colores(self.plantilla_cartas):
-            club_carta = cartas.nombre_club(self.plantilla_cartas, clave) or ("C.F. AMPOSTA" if not clave else "")
-            self.combo_carta.addItem(f"{nombre}  ·  {club_carta}" if club_carta else nombre, clave or "")
-        f_texto = QGridLayout()
-        f_texto.setHorizontalSpacing(10)
-        f_texto.setVerticalSpacing(4)
-        f_texto.addWidget(rol(QLabel("Nombre del club (imanes)"), "suave"), 0, 0)
-        f_texto.addWidget(rol(QLabel("Temporada"), "suave"), 0, 1)
-        f_texto.addWidget(self.txt_club, 1, 0)
-        f_texto.addWidget(self.txt_temporada, 1, 1)
-        f_texto.addWidget(rol(QLabel("Plantilla de carta del equipo"), "suave"), 2, 0)
-        f_texto.addWidget(self.combo_carta, 3, 0, 1, 2)
-        v2.addLayout(f_texto)
-        fila.addWidget(t2, 2)
-        lay.addLayout(fila)
-        self.pintar_logos(self.ajustes_app.value("escudo", ""))
-        self._poner_carta(self._carta_de_escudo())
-        self.combo_escudo.currentIndexChanged.connect(self.escudo_cambiado)
-        self.combo_carta.currentIndexChanged.connect(self.carta_cambiada)
+        self.llenar_cartas()
 
-        # 03 productos
-        t3, v3 = tema.tarjeta("¿Qué quieres hacer?", 3)
-        prod = QHBoxLayout()
-        prod.setSpacing(8)
+        # productos
         self.casillas = {}
-        for p in productos.lista_plantillas():
-            c = rol(QCheckBox(p["nombre"].capitalize()), "pastilla")
+        for id_ in productos.ids_productos():
+            c = rol(QCheckBox(CORTOS.get(id_, productos.NOMBRES.get(id_, id_).capitalize())), "pastilla")
             c.setCursor(Qt.PointingHandCursor)
             c.setChecked(True)
             c.toggled.connect(self.productos_cambiados)
-            self.casillas[p["id"]] = c
-            prod.addWidget(c)
-        prod.addStretch()
-        v3.addLayout(prod)
+            self.casillas[id_] = c
         self.b_piel = QCheckBox("Retocar la piel: quitar granos y rojeces que se noten (las pecas y los lunares se dejan)")
         self.b_piel.setChecked(True)
         self.b_piel.toggled.connect(self.piel_cambiada)
-        v3.addWidget(self.b_piel)
-        lay.addWidget(t3)
 
-        # 04 jugadores y revisión automática
-        t4, v4 = tema.tarjeta("Jugadores", 4)
+        # jugadores y revisión automática
         self.rejilla = QWidget()
         self.rejilla_lay = QGridLayout(self.rejilla)
         self.rejilla_lay.setSpacing(12)
         self.rejilla_lay.setContentsMargins(0, 0, 0, 0)
         self.rejilla_lay.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        sc = QScrollArea()
-        sc.setWidgetResizable(True)
-        sc.setWidget(self.rejilla)
-        v4.addWidget(sc, 1)
+        self.sc_rejilla = QScrollArea()
+        self.sc_rejilla.setWidgetResizable(True)
+        self.sc_rejilla.setWidget(self.rejilla)
         self.lbl_rev = QLabel("")
-        v4.addWidget(self.lbl_rev)
         self.lista_avisos = QListWidget()
         self.lista_avisos.setMaximumHeight(120)
         self.lista_avisos.itemDoubleClicked.connect(self.abrir_aviso)
         self.lista_avisos.hide()
-        v4.addWidget(self.lista_avisos)
-        lay.addWidget(t4, 1)
 
-        # abajo: dónde se guarda, cómo va y los botones
-        abajo = QHBoxLayout()
-        abajo.setSpacing(10)
+        # dónde se guarda, cómo va y los botones
         self.lbl_salida = rol(QLabel(), "suave")
-        b = rol(QPushButton("Cambiar"), "enlace")
-        b.clicked.connect(self.elegir_salida)
+        self.b_salida = rol(QPushButton("Cambiar"), "enlace")
+        self.b_salida.clicked.connect(self.elegir_salida)
         self.b_registro = rol(QPushButton("Registro"), "enlace")
         self.b_registro.setCheckable(True)
         self.estado = rol(QLabel(""), "suave")
@@ -702,28 +980,165 @@ class Ventana(QMainWindow):
         self.barra.hide()
         self.b_revisar = QPushButton("Revisión rápida de encuadres")
         self.b_revisar.clicked.connect(self.revisar)
+        self.b_preajustes = QPushButton("Preajustes de encuadre")
+        self.b_preajustes.setToolTip("Coloca un jugador solo y una foto de dos como quieres que salgan "
+                                     "en cada producto: todos los equipos saldrán así")
+        self.b_preajustes.clicked.connect(self.abrir_preajustes)
         self.b_generar = rol(QPushButton("Generar  →"), "primario")
         self.b_generar.clicked.connect(self.generar)
-        for w in (self.lbl_salida, b, self.b_registro):
-            abajo.addWidget(w)
-        abajo.addStretch(1)
-        for w in (self.estado, self.barra, self.b_revisar, self.b_generar):
-            abajo.addWidget(w)
-        lay.addLayout(abajo)
         self.registro = QPlainTextEdit()
         self.registro.setReadOnly(True)
         self.registro.setMaximumHeight(110)
         self.registro.hide()
-        self.b_registro.toggled.connect(self.registro.setVisible)
+
+    def _montar(self):
+        """Interfaz clásica: todo en una pantalla."""
+        central = tema.Fondo()
+        self.setCentralWidget(central)
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(28, 18, 28, 18)
+        lay.setSpacing(14)
+
+        # cabecera: nombre, qué es y si está trabajando
+        cab = QHBoxLayout()
+        cab.addWidget(tema.logo())
+        cab.addSpacing(16)
+        cab.addWidget(self.ceja_deporte, 0, Qt.AlignVCenter)
+        cab.addSpacing(12)
+        for b in self.b_deportes.values():
+            cab.addWidget(b, 0, Qt.AlignVCenter)
+        cab.addStretch()
+        for w in (self.b_abrir, self.b_plantillas, self.pastilla):
+            cab.addWidget(w, 0, Qt.AlignVCenter)
+        lay.addLayout(cab)
+
+        # 01 fotos y 02 club
+        fila = QHBoxLayout()
+        fila.setSpacing(14)
+        t1, v1 = tema.tarjeta("Fotos del equipo", 1)
+        zonas = QHBoxLayout()
+        zonas.setSpacing(12)
+        zonas.addWidget(self.zona, 3)
+        zonas.addWidget(self.zona_rec, 2)
+        v1.addLayout(zonas)
+        v1.addWidget(self.info)
+        fila.addWidget(t1, 3)
+
+        t2, v2 = tema.tarjeta("Club", 2)
+        v2.addLayout(self.montar_escudo())
+        v2.addLayout(self.montar_textos_club())
+        fila.addWidget(t2, 2)
+        lay.addLayout(fila)
+
+        # 03 productos
+        t3, v3 = tema.tarjeta("¿Qué quieres hacer?", 3)
+        prod = QHBoxLayout()
+        prod.setSpacing(8)
+        for c in self.casillas.values():
+            prod.addWidget(c)
+        prod.addStretch()
+        v3.addLayout(prod)
+        v3.addWidget(self.b_piel)
+        lay.addWidget(t3)
+
+        # 04 jugadores y revisión automática
+        t4, v4 = tema.tarjeta("Jugadores", 4)
+        v4.addWidget(self.sc_rejilla, 1)
+        v4.addWidget(self.lbl_rev)
+        v4.addWidget(self.lista_avisos)
+        lay.addWidget(t4, 1)
+
+        # abajo: dónde se guarda, cómo va y los botones
+        abajo = QHBoxLayout()
+        abajo.setSpacing(10)
+        for w in (self.lbl_salida, self.b_salida, self.b_registro):
+            abajo.addWidget(w)
+        abajo.addStretch(1)
+        for w in (self.estado, self.barra, self.b_preajustes, self.b_revisar, self.b_generar):
+            abajo.addWidget(w)
+        lay.addLayout(abajo)
         lay.addWidget(self.registro)
-        self.activar(False)
-        self.actualizar_salida()
+
+    def montar_escudo(self):
+        f_escudo = QHBoxLayout()
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        col.addWidget(self.combo_escudo)
+        col.addWidget(self.b_logos, 0, Qt.AlignLeft)
+        f_escudo.addWidget(self.vista_escudo, 0, Qt.AlignTop)
+        f_escudo.addLayout(col, 1)
+        return f_escudo
+
+    def montar_textos_club(self):
+        f_texto = QGridLayout()
+        f_texto.setHorizontalSpacing(10)
+        f_texto.setVerticalSpacing(4)
+        f_texto.addWidget(rol(QLabel("Nombre del club (imanes)"), "suave"), 0, 0)
+        f_texto.addWidget(rol(QLabel("Temporada"), "suave"), 0, 1)
+        f_texto.addWidget(self.txt_club, 1, 0)
+        f_texto.addWidget(self.txt_temporada, 1, 1)
+        f_texto.addWidget(rol(QLabel("Plantilla de carta del equipo"), "suave"), 2, 0)
+        f_texto.addWidget(self.combo_carta, 3, 0, 1, 2)
+        f_texto.addWidget(rol(QLabel("Imanes rectangulares: color de la franja · letras"), "suave"), 4, 0, 1, 2)
+        colores = QHBoxLayout()
+        colores.setSpacing(6)
+        for w in (self.b_color, self.txt_color, self.b_letras, self.txt_letras):
+            colores.addWidget(w)
+        colores.addStretch()
+        f_texto.addLayout(colores, 5, 0, 1, 2)
+        return f_texto
+
+    # --- color de los imanes rectangulares ----------------------------------------
+    def elegir_color(self, campo):
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QColorDialog
+        actual = productos.color_hex(campo.text()) or productos.color_hex(campo.placeholderText()) or (114, 185, 225)
+        c = QColorDialog.getColor(QColor(*actual), self, "Color de los imanes")
+        if c.isValid():
+            campo.setText(c.name().upper())
+
+    def color_cambiado(self):
+        """Muestra el color en su cuadrado y lo recuerda para el escudo elegido."""
+        for campo, boton in ((self.txt_color, self.b_color), (self.txt_letras, self.b_letras)):
+            c = productos.color_hex(campo.text())
+            mal = bool(campo.text().strip()) and c is None
+            campo.setStyleSheet(f"border-color:{tema.ROJO}" if mal else "")
+            if c is None and campo is self.txt_letras:
+                c = productos.letras_para(productos.color_hex(self.txt_color.text()) or (114, 185, 225))
+            c = c or (114, 185, 225)
+            boton.setStyleSheet(f"background:rgb{c};border:1.5px solid {tema.BORDE_FUERTE};border-radius:8px")
+        if getattr(self, "_poniendo_color", False):
+            return
+        nombre = self.combo_escudo.currentText() if self.combo_escudo.currentData() else ""
+        if nombre:
+            base = f"color_iman/{deporte.actual()}/{nombre}"
+            self.ajustes_app.setValue(base, self.txt_color.text().strip())
+            self.ajustes_app.setValue(base.replace("color_iman/", "color_letras/"), self.txt_letras.text().strip())
+
+    def poner_color(self, color, letras):
+        # el color propuesto (o el guardado) solo se pinta: se guarda cuando el operario lo cambia
+        self._poniendo_color = True
+        self.txt_color.setText(color or "")
+        self.txt_letras.setText(letras or "")
+        self.color_cambiado()
+        self._poniendo_color = False
+
+    def color_del_escudo(self):
+        """El color guardado para este escudo; si no hay, el color principal del escudo."""
+        nombre = self.combo_escudo.currentText() if self.combo_escudo.currentData() else ""
+        base = f"color_iman/{deporte.actual()}/{nombre}"
+        guardado = self.ajustes_app.value(base, "") if nombre else ""
+        if guardado:
+            return guardado, self.ajustes_app.value(base.replace("color_iman/", "color_letras/"), "")
+        ruta = self.combo_escudo.currentData()
+        return (club.color_principal(ruta) if ruta else ""), ""
 
     # --- escudo del club y plantillas ---------------------------------------
     def pintar_logos(self, elegido=None):
         self.combo_escudo.blockSignals(True)
         self.combo_escudo.clear()
-        self.combo_escudo.addItem("El de la plantilla (C.F. AMPOSTA)", None)
+        self.combo_escudo.addItem("El de la plantilla (C.F. AMPOSTA)" if deporte.es_futbol() else "El de la plantilla",
+                                  None)
         for nombre, ruta in club.lista_logos():
             self.combo_escudo.addItem(nombre, ruta)
         i = self.combo_escudo.findData(elegido) if elegido else 0
@@ -743,21 +1158,27 @@ class Ventana(QMainWindow):
 
     def escudo_cambiado(self):
         ruta = self.combo_escudo.currentData()
-        self.ajustes_app.setValue("escudo", ruta or "")
+        self.ajustes_app.setValue(self._clave_escudo(), ruta or "")
         self._poner_carta(self._carta_de_escudo())
         nombre = self.combo_escudo.currentText()
+        guardado = club.texto_guardado(nombre)
+        suyo = self._nombre_de_su_carta(nombre)
+        if suyo and guardado and (guardado == nombre.upper() or
+                                  (guardado in self._nombres_de_cartas() and guardado != suyo)):
+            # el nombre del archivo guardado sin escribirlo, o el de la carta de otro club que
+            # se guardó por error, no valen: va el de su plantilla
+            guardado = None
         if not ruta:
             texto = ""
-        elif club.texto_guardado(nombre) and not (cartas.con_plantilla(self.plantilla_cartas, nombre) and
-                                                   club.texto_guardado(nombre) == nombre.upper()):
-            # (el nombre del archivo guardado sin escribirlo no vale: va el del equipo)
-            texto = club.texto_guardado(nombre)
-        elif cartas.con_plantilla(self.plantilla_cartas, nombre):
-            texto = cartas.nombre_club(self.plantilla_cartas, self.combo_carta.currentData() or None)
+        elif guardado:
+            texto = guardado
+        elif suyo:
+            texto = suyo
         else:
             texto = club.texto_club(nombre)
         self.txt_club.setText(texto)
         self._pintar_escudo()
+        self.poner_color(*self.color_del_escudo())
 
     def _carta_de_escudo(self):
         """Color de carta para el escudo elegido: el que se eligió la última vez para ese
@@ -765,16 +1186,41 @@ class Ventana(QMainWindow):
         if not self.combo_escudo.currentData():
             return ""
         nombre = self.combo_escudo.currentText()
+        if self.plantilla_cartas is None:
+            return ""
         # el escudo de un equipo con plantilla propia lleva siempre la suya
         if cartas.con_plantilla(self.plantilla_cartas, nombre):
             return cartas.color_para(self.plantilla_cartas, nombre) or ""
         # un club sin plantilla: la que se eligió la última vez para él
         return self.ajustes_app.value("carta/" + nombre, "") or ""
 
+    def llenar_cartas(self):
+        """Las plantillas de carta de los equipos en su desplegable (también al actualizarlas)."""
+        antes = self.combo_carta.currentData()
+        self.combo_carta.blockSignals(True)
+        self.combo_carta.clear()
+        if not productos.disponible("cartas"):
+            # básquet sin cartas subidas todavía
+            self.plantilla_cartas = None
+            self.combo_carta.addItem("Sube las cartas de básquet en «Plantillas…»", "")
+            self.combo_carta.setEnabled(False)
+            self.combo_carta.blockSignals(False)
+            return
+        self.combo_carta.setEnabled(True)
+        self.plantilla_cartas = productos.cargar_plantilla("cartas")
+        for clave, nombre in cartas.colores(self.plantilla_cartas):
+            club_carta = cartas.nombre_club(self.plantilla_cartas, clave) or ("C.F. AMPOSTA" if not clave else "")
+            self.combo_carta.addItem(f"{nombre}  ·  {club_carta}" if club_carta else nombre, clave or "")
+        self.combo_carta.setCurrentIndex(max(0, self.combo_carta.findData(antes or "")))
+        self.combo_carta.blockSignals(False)
+
     def _poner_carta(self, clave):
         self.combo_carta.blockSignals(True)
         self.combo_carta.setCurrentIndex(max(0, self.combo_carta.findData(clave or "")))
         self.combo_carta.blockSignals(False)
+        if self.plantilla_cartas is None:
+            self.txt_club.setPlaceholderText("Nombre del club")
+            return
         self.txt_club.setPlaceholderText(cartas.nombre_club(self.plantilla_cartas, clave or None) or "C.F. AMPOSTA")
 
     def carta_cambiada(self):
@@ -782,6 +1228,8 @@ class Ventana(QMainWindow):
         escrito a mano). El escudo no se toca: se puede usar cualquier escudo con cualquier
         plantilla y escribir el nombre que se quiera."""
         p = self.plantilla_cartas
+        if p is None:
+            return
         clave = self.combo_carta.currentData() or None
         if self.combo_escudo.currentData():
             self.ajustes_app.setValue("carta/" + self.combo_escudo.currentText(), clave or "")
@@ -807,10 +1255,30 @@ class Ventana(QMainWindow):
         t.club = self.txt_club.text().strip() or None
         t.carta = self.combo_carta.currentData() or None
         t.temporada = self.txt_temporada.text().strip() or None
-        if t.escudo and t.club:
-            club.guardar_texto_club(self.combo_escudo.currentText(), t.club)
+        t.color_iman = self.txt_color.text().strip() if productos.color_hex(self.txt_color.text()) else None
+        t.color_letras = self.txt_letras.text().strip() if productos.color_hex(self.txt_letras.text()) else None
+        nombre = self.combo_escudo.currentText()
+        # solo un nombre escrito a mano: el de la plantilla de carta de otro club no se queda
+        # como nombre de este (el Amposta salía «SECER L'ATMELLA DE MAR» en los imanes)
+        if t.escudo and t.club and t.club != self._nombre_de_su_carta(nombre) and \
+                t.club not in self._nombres_de_cartas():
+            club.guardar_texto_club(nombre, t.club)
+
+    def _nombres_de_cartas(self):
+        p = self.plantilla_cartas
+        if p is None:
+            return set()
+        return {cartas.nombre_club(p, c) or "C.F. AMPOSTA" for c, _ in cartas.colores(p)}
+
+    def _nombre_de_su_carta(self, nombre_escudo):
+        """El nombre del club de la plantilla de carta de ese escudo, o None si no tiene."""
+        p = self.plantilla_cartas
+        if p is None or not cartas.con_plantilla(p, nombre_escudo):
+            return None
+        return cartas.nombre_club(p, cartas.color_para(p, nombre_escudo)) or "C.F. AMPOSTA"
 
     def marca_de_trabajo(self, t):
+        t.escudo = club.ruta_logo(t.escudo)
         if t.escudo and self.combo_escudo.findData(t.escudo) < 0 and os.path.exists(t.escudo):
             self.combo_escudo.addItem(os.path.splitext(os.path.basename(t.escudo))[0], t.escudo)
         self.combo_escudo.blockSignals(True)
@@ -820,32 +1288,61 @@ class Ventana(QMainWindow):
         self._poner_carta(t.carta)
         self.txt_club.setText(t.club or "")
         self.txt_temporada.setText(t.temporada or club.temporada_actual())
+        if t.color_iman or t.color_letras:
+            self.poner_color(t.color_iman, t.color_letras)
 
     def dialogo_plantillas(self):
+        if self.ocupado():
+            return
+        futbol = deporte.es_futbol()
         d = QDialog(self)
-        d.setWindowTitle("Plantillas")
-        d.setMinimumWidth(760)
+        d.setWindowTitle(f"Plantillas de {deporte.nombre().lower()}")
+        d.setMinimumWidth(780)
         v = QVBoxLayout(d)
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(12)
-        v.addWidget(tema.ceja("[ plantillas ]  de cada año"))
-        v.addWidget(rol(QLabel("Plantillas"), "titulo"))
-        v.addWidget(rol(QLabel("Para poner la plantilla de un año nuevo, elige su archivo original.\n"
-                           "El programa la convierte, la prueba y, si sale bien, la usa a partir de ahora.\n"
-                           "«Encuadre…» cambia cómo sale el jugador (más cerca, más lejos, más arriba...)."), "suave"))
+        v.addWidget(tema.ceja(f"[ plantillas ]  {deporte.nombre().lower()}"))
+        v.addWidget(rol(QLabel(f"Plantillas de {deporte.nombre().lower()}"), "titulo"))
+        v.addWidget(rol(QLabel(
+            ("Para poner la plantilla de un año nuevo, elige su archivo original.\n" if futbol else
+             "Sube aquí las plantillas de básquet (las de fútbol no se tocan). Lo más fácil: «Subir varias a la "
+             "vez…» y elegir todos los archivos; el programa sabe de qué producto es cada uno.\n") +
+            "El programa la convierte, la prueba y, solo si sale bien, la usa a partir de ahora; si algo falla "
+            "se queda la que había.\n«Encuadre…» cambia cómo sale el jugador (más cerca, más lejos, más arriba...)."),
+            "suave"))
+        v.itemAt(v.count() - 1).widget().setWordWrap(True)
+        varias = rol(QPushButton("Subir varias a la vez…"), "primario")
+        varias.setToolTip("Elige todos los archivos de las plantillas: TIFF de 15x20, pared y cartas, PDF del "
+                          "sobremesa y .ai de los imanes. Cada uno va a su producto.")
+        v.addWidget(varias, 0, Qt.AlignLeft)
         elegido = {}
-        filas = list(actualizar.ACTUALIZABLES.items()) + [("llaveros", ("Llaveros", None, ""))]
+
+        def pedir_varias(_=False):
+            rutas, _f = QFileDialog.getOpenFileNames(
+                d, f"Plantillas de {deporte.nombre().lower()} (todas las que quieras)", "",
+                "Plantillas (*.tif *.tiff *.pdf *.ai)")
+            if rutas:
+                elegido.update(varias=rutas)
+                d.accept()
+        varias.clicked.connect(pedir_varias)
+        filas = list(actualizar.ACTUALIZABLES.items()) + [
+            ("imanes_rect", ("Imanes rectangulares", None, "Los dibuja el programa: el color de la franja se elige "
+                                                         "en «Club»")),
+            ("llaveros", ("Llaveros", None, ""))]
         for id_, (nombre, filtro, ayuda) in filas:
             fila = QHBoxLayout()
             etiqueta = QLabel(f"<b>{nombre}</b><br><span style='color:{tema.SUAVE};font-size:12px'>"
                               f"{actualizar.info(id_)}</span>")
             etiqueta.setToolTip(ayuda)
-            b = rol(QPushButton("Actualizar…"), "blanco")
+            hay = productos.disponible(id_)
+            b = rol(QPushButton("Actualizar…" if futbol else ("Cambiar…" if hay else "Subir…")), "blanco")
             b.setToolTip(ayuda)
             b.setVisible(filtro is not None)
             e = QPushButton("Encuadre…")
-            o = rol(QPushButton("Volver a la original"), "enlace")
+            e.setEnabled(hay)
+            o = rol(QPushButton("Volver a la original" if futbol else "Quitar"), "enlace")
             o.setEnabled(actualizar.propia(id_))
+            o.setVisible(futbol or (filtro is not None and hay))
 
             def encuadrar(_=False, id_=id_):
                 if self.dialogo_encuadre(id_):
@@ -853,16 +1350,26 @@ class Ventana(QMainWindow):
                     self.dialogo_plantillas()
 
             def pedir(_=False, id_=id_, filtro=filtro, nombre=nombre):
-                ruta, _f = QFileDialog.getOpenFileName(d, f"Archivo nuevo: {nombre}", "", filtro)
+                if id_ == "cartas":
+                    # una o varias: cada TIFF va a la carta de su equipo por el nombre del archivo
+                    ruta, _f = QFileDialog.getOpenFileNames(
+                        d, "Cartas nuevas (una o varias; el nombre dice el equipo: TORTOSA2027.tif...)", "", filtro)
+                else:
+                    ruta, _f = QFileDialog.getOpenFileName(d, f"Archivo nuevo: {nombre}", "", filtro)
                 if ruta:
                     elegido.update(id_=id_, ruta=ruta)
                     d.accept()
 
             def original(_=False, id_=id_, nombre=nombre):
-                if QMessageBox.question(d, "Volver a la original",
-                                        f"¿Usar otra vez la plantilla de {nombre} que viene con el programa?") \
-                        == QMessageBox.Yes:
+                pregunta = (f"¿Usar otra vez la plantilla de {nombre} que viene con el programa?" if futbol else
+                            f"¿Quitar la plantilla de básquet de {nombre}? Para volver a hacer ese producto en "
+                            "básquet habrá que subirla otra vez.")
+                if QMessageBox.question(d, "Volver a la original" if futbol else "Quitar plantilla",
+                                        pregunta) == QMessageBox.Yes:
                     actualizar.restaurar(id_)
+                    if id_ == "cartas":
+                        self.llenar_cartas()
+                        self._poner_carta(self._carta_de_escudo())
                     d.reject()
                     self.dialogo_plantillas()
 
@@ -877,11 +1384,32 @@ class Ventana(QMainWindow):
         cerrar = QPushButton("Cerrar")
         cerrar.clicked.connect(d.reject)
         v.addWidget(cerrar, 0, Qt.AlignRight)
-        if d.exec() == QDialog.Accepted and elegido:
+        aceptado = d.exec() == QDialog.Accepted
+        if aceptado and elegido.get("varias"):
+            self.en_segundo_plano(lambda prog: actualizar.actualizar_varios(elegido["varias"], prog),
+                                  self.plantillas_subidas)
+        elif aceptado and elegido:
             self.en_segundo_plano(lambda prog: actualizar.actualizar(elegido["id_"], elegido["ruta"], prog),
                                   self.plantilla_actualizada)
 
+    def plantillas_subidas(self, resultados):
+        """Resumen de «Subir varias a la vez»: qué ha ido a cada producto y qué no."""
+        nombres = {k: v[0] for k, v in actualizar.ACTUALIZABLES.items()}
+        lineas = []
+        for archivos, id_, bien, texto in resultados:
+            a = ", ".join(os.path.basename(x) for x in archivos)
+            lineas.append(("✓ " if bien else "✗ ") + (f"{nombres.get(id_, '?')}: " if id_ else "") + f"{a} — {texto}")
+        self.refrescar_deporte()
+        bien = sum(1 for r in resultados if r[2])
+        caja = QMessageBox.information if bien == len(resultados) else QMessageBox.warning
+        caja(self, "Plantillas", f"Subidas bien: {bien} de {len(resultados)}.\n\n" + "\n\n".join(lineas) +
+             ("" if bien == len(resultados) else "\n\nLas que no han subido siguen como estaban."))
+
     def plantilla_actualizada(self, r):
+        self.refrescar_deporte()
+        if r["id"] == "cartas":
+            self.llenar_cartas()
+            self._poner_carta(self._carta_de_escudo())
         # al subir una plantilla se pregunta enseguida cómo tiene que salir el jugador
         self.dialogo_encuadre(r["id"], "✓ La plantilla nueva funciona y se usa a partir de ahora: " + r["resumen"] +
                               ("<br>⚠ " + "<br>".join(r["avisos"]) if r["avisos"] else ""))
@@ -895,16 +1423,76 @@ class Ventana(QMainWindow):
         self.productos_cambiados()   # los avisos de encuadre se rehacen con el nuevo
         return True
 
+    # --- deporte ---------------------------------------------------------------
+    def cambiar_deporte(self, d):
+        if d == deporte.actual():
+            return
+        if self.ocupado():
+            self.refrescar_deporte()          # no se cambia a mitad de un trabajo
+            return
+        t = self.trabajo
+        if t is not None and t.jugadores and QMessageBox.question(
+                self, deporte.nombre(d), f"¿Pasar el equipo cargado a {deporte.nombre(d).lower()}? Se vuelve a "
+                "analizar con las plantillas y los preajustes de ese deporte.") != QMessageBox.Yes:
+            self.refrescar_deporte()
+            return
+        deporte.poner(d)
+        self.ajustes_app.setValue("deporte", d)
+        self.refrescar_deporte()
+        if t is not None:
+            t.deporte = d
+            if t.jugadores:
+                self.analizar()
+
+    def _clave_escudo(self):
+        """El escudo elegido se recuerda por deporte (cada uno tiene su lista)."""
+        return "escudo" if deporte.es_futbol() else "escudo/" + deporte.actual()
+
+    def refrescar_deporte(self):
+        """Lo que cambia con el deporte: el título, las plantillas, los escudos y las cartas."""
+        d = deporte.actual()
+        for k, b in self.b_deportes.items():
+            b.blockSignals(True)
+            b.setChecked(k == d)
+            b.blockSignals(False)
+        self.ceja_deporte.setText(f"[ {deporte.nombre().lower()} ]  fotos de equipo a productos".upper())
+        for id_, c in self.casillas.items():
+            hay = productos.disponible(id_)
+            nombre = CORTOS.get(id_, productos.NOMBRES.get(id_, id_).capitalize())
+            c.blockSignals(True)
+            c.setText(nombre if hay else f"{nombre} ⚠")
+            if not hay:
+                c.setChecked(False)
+            c.setEnabled(hay)
+            c.setToolTip(productos.NOMBRES.get(id_, id_).capitalize() if hay else
+                         "Falta su plantilla: súbela en «Plantillas…» (sin ella este producto no se puede hacer "
+                         f"en {deporte.nombre().lower()}).")
+            c.blockSignals(False)
+        self.combo_escudo.setItemText(0, "El de la plantilla (C.F. AMPOSTA)" if deporte.es_futbol()
+                                      else "El de la plantilla")
+        self.llenar_cartas()
+        self._poner_carta(self._carta_de_escudo())
+        if getattr(self, "_logos_de", None) != d:
+            # la lista de escudos de este deporte y el último elegido en él
+            self._logos_de = d
+            self.pintar_logos(self.ajustes_app.value(self._clave_escudo(), ""))
+            self.escudo_cambiado()
+        if self.trabajo is not None:
+            self.productos_cambiados()
+
     # --- carga -------------------------------------------------------------
     def activar(self, si):
         self.b_generar.setEnabled(si)
         self.b_revisar.setEnabled(si)
+        self.b_preajustes.setEnabled(si)
         # mientras trabaja en segundo plano no se puede tocar nada que el motor esté leyendo
         ocupado = self.hilo is not None and self.hilo.isRunning()
         self.pastilla.setText(tema.punto(tema.ROSA) + "  TRABAJANDO" if ocupado else tema.punto(tema.VERDE) + "  LISTO")
-        for w in (self.rejilla, self.lista_avisos, self.zona, self.zona_rec, *self.casillas.values(),
-                  self.combo_escudo, self.txt_club, self.txt_temporada):
+        for w in (self.rejilla, self.lista_avisos, self.zona, self.zona_rec, self.b_abrir,
+                  self.combo_escudo, self.txt_club, self.txt_temporada, *self.b_deportes.values(), self.b_plantillas):
             w.setEnabled(not ocupado)
+        for id_, c in self.casillas.items():
+            c.setEnabled(not ocupado and productos.disponible(id_))
 
     def ocupado(self):
         return self.hilo is not None and self.hilo.isRunning()
@@ -947,11 +1535,11 @@ class Ventana(QMainWindow):
         if not motor.buscar_fotos(carpeta):
             QMessageBox.warning(self, "Sin fotos", "En esa carpeta no hay fotos.")
             return
-        propuesto = os.path.basename(carpeta.rstrip("/\\"))
-        if propuesto.upper() in ("ARREGLADES", "ARREGLADAS"):
-            propuesto = os.path.basename(os.path.dirname(carpeta.rstrip("/\\")))
-        equipo, ok = QInputDialog.getText(self, "Nombre del equipo", "¿Cómo se llama el equipo?", text=propuesto)
+        equipo, ok = QInputDialog.getText(self, "Nombre del equipo", "¿Cómo se llama el equipo?",
+                                          text=self.nombre_propuesto(carpeta))
         if not ok or not equipo.strip():
+            return
+        if not self.elegir_club(carpeta):
             return
         # los productos van dentro de la misma carpeta que se ha arrastrado
         self.trabajo = motor.Trabajo(equipo=equipo.strip(), carpeta_fotos=carpeta, carpeta_salida=carpeta,
@@ -961,6 +1549,46 @@ class Ventana(QMainWindow):
             self.trabajo.carpeta_recortes = self.zona_rec.property("ruta")
         self.zona.mostrar(equipo.strip(), carpeta, hecho=True)
         self.analizar()
+
+    def elegir_club(self, carpeta):
+        """Cada equipo pregunta su club: antes se quedaba el escudo del equipo anterior y un
+        equipo de Batea podía salir con el escudo y la carta de Amposta. Se propone el que
+        se eligió la última vez para esa palabra de la carpeta o el que nombra la carpeta."""
+        nombres = [self.combo_escudo.itemText(i) for i in range(self.combo_escudo.count())]
+        logos = nombres[1:]
+        palabras = club.claves_carpeta(carpeta)
+        propuesto = None
+        for w in reversed(palabras):               # la carpeta más concreta primero
+            r = self.ajustes_app.value("club_palabra/" + w, "")
+            if r in logos:
+                propuesto = r
+                break
+        adivinado = club.adivinar_escudo(carpeta, logos)
+        propuesto = propuesto or adivinado or self.combo_escudo.currentText()
+        elegido, ok = QInputDialog.getItem(
+            self, "Club del equipo", "¿De qué club es este equipo?\n"
+            "(el escudo y la plantilla de carta van con el club)", nombres,
+            max(0, nombres.index(propuesto)) if propuesto in nombres else 0, False)
+        if not ok:
+            return False
+        if adivinado and elegido != adivinado:
+            # se recuerda para las palabras que le hicieron pensar en otro club (JESÚS -> Catalonia)
+            for w in set(club.claves_carpeta(adivinado)) & set(palabras):
+                self.ajustes_app.setValue("club_palabra/" + w, elegido)
+        i = nombres.index(elegido)
+        if i != self.combo_escudo.currentIndex():
+            self.combo_escudo.setCurrentIndex(i)       # pone su carta y el nombre del club
+        else:
+            # el mismo club que ya estaba elegido (al abrir el programa, el de la última vez):
+            # también se ponen su carta y su nombre, que si no saldría el de la plantilla (Amposta)
+            self.escudo_cambiado()
+        return True
+
+    def nombre_propuesto(self, carpeta):
+        propuesto = os.path.basename(carpeta.rstrip("/\\"))
+        if propuesto.upper() in ("ARREGLADES", "ARREGLADAS"):
+            propuesto = os.path.basename(os.path.dirname(carpeta.rstrip("/\\")))
+        return propuesto
 
     def cargar_recortes(self, carpeta):
         self.zona_rec.setProperty("ruta", carpeta)
@@ -976,13 +1604,23 @@ class Ventana(QMainWindow):
         self.en_segundo_plano(lambda prog: motor.abrir_proyecto(ruta, prog), self._proyecto_abierto)
 
     def _proyecto_abierto(self, t):
+        self.trabajo = None                  # primero el deporte del proyecto (sus escudos y cartas)
+        self.ajustes_app.setValue("deporte", t.deporte)
+        self.refrescar_deporte()
         self.trabajo = t
         self.desde_proyecto = True
         self.marca_de_trabajo(t)
         self.zona.mostrar(t.equipo, t.carpeta_fotos, hecho=True)
+        # sin avisar a cada casilla: al marcar una se rehacía t.productos con lo marcado hasta
+        # entonces y las siguientes se marcaban mal (salían productos que no eran del proyecto)
+        elegidos = list(t.productos)
         for id_, c in self.casillas.items():
-            c.setChecked(id_ in t.productos)
+            c.blockSignals(True)
+            c.setChecked(id_ in elegidos)
+            c.blockSignals(False)
         self.b_piel.setChecked(t.retocar_piel)
+        self.refrescar_deporte()             # las casillas de lo que no tiene plantilla
+        self._poner_carta(t.carta)           # y la carta que llevaba el proyecto
         self.analizado(t)
 
     def analizar(self):
@@ -997,6 +1635,43 @@ class Ventana(QMainWindow):
         self.pintar_info()
         self.pintar_avisos()
         self.activar(True)
+        # fotos de dos o más jugadores: se abre solo el controlador del encuadre
+        QTimer.singleShot(0, self.abrir_grupos)
+
+    def abrir_grupos(self):
+        """Si hay fotos de dos o más jugadores sin colocar, abre el controlador del encuadre
+        con solo esas fotos para colocarlas a mano en cada producto."""
+        t = self.trabajo
+        if t is None:
+            return
+        if self.ocupado():
+            # el análisis aún está terminando: se prueba otra vez en un momento
+            QTimer.singleShot(300, self.abrir_grupos)
+            return
+        con_pelota = {a.foto for a in t.avisos if a.revisor == "pelota"}
+        grupos = [j for j in t.jugadores if j.incluido and j.tipo == "jugador" and (
+            (getattr(j.puntos, "grupo", None) and "pareja" not in j.revisados) or
+            (j.id in con_pelota and "pelota" not in j.revisados))]
+        t.productos = self.productos_elegidos()
+        if not grupos or not t.productos:
+            return
+        prod = next((i for i in t.productos
+                     if any(j in motor.jugadores_para(t, productos.cargar_plantilla(i)) for j in grupos)), None)
+        if prod is None:
+            return
+        self.marca_a_trabajo(t)
+        d = Revision(t, self, prod, grupos[0].id, fotos=[j.id for j in grupos])
+        d.setWindowTitle(f"Controlador del encuadre · {len(grupos)} "
+                         f"{'foto' if len(grupos) == 1 else 'fotos'} para mirar (varios jugadores o la pelota): "
+                         "colócalas en cada producto (arrastra y usa la rueda)")
+        d.exec()
+        for j in grupos:
+            for r in (("pareja",) if getattr(j.puntos, "grupo", None) else ()) + \
+                    (("pelota",) if j.id in con_pelota else ()):
+                if r not in j.revisados:
+                    j.revisados.append(r)
+        t.avisos = motor.filtrar_avisos(t, t.avisos)
+        self.tras_revision()
 
     def pintar_avisos(self):
         """Resumen de los revisores automáticos: solo se listan las cosas que hay que mirar."""
@@ -1130,11 +1805,31 @@ class Ventana(QMainWindow):
                 v.addWidget(rol(QLabel(f"↻ llavero {j.giro_auto:+.1f}°".replace(".", ",")), "suave"))
             if j.ruta_recorte:
                 v.addWidget(rol(QLabel("✓ recorte"), "suave"))
-            self.rejilla_lay.addWidget(caja, i // 7, i % 7)
+            if getattr(j.puntos, "grupo", None):
+                v.addWidget(rol(QLabel(f"👥 foto de {len(j.puntos.grupo['cabezas'])}"), "suave"))
+            v.addStretch(1)
+            # todas las fichas igual de altas: con «↻ llavero» unas eran más altas y la fila bailaba
+            caja.setFixedHeight(284)
+            self.rejilla_lay.addWidget(caja, i // 7, i % 7, Qt.AlignTop)
 
     # --- revisión y generación ---------------------------------------------
     def productos_elegidos(self):
         return [k for k, c in self.casillas.items() if c.isChecked()]
+
+    def abrir_preajustes(self):
+        """Controlador de preajustes: con las fotos del equipo cargado se coloca un jugador
+        solo y una foto de dos o más como se quiere; «Guardar como preajuste» lo deja para
+        todos los equipos."""
+        t = self.trabajo
+        t.productos = self.productos_elegidos()
+        if not t.productos:
+            QMessageBox.information(self, "Sin productos", "Marca los productos que quieras preajustar.")
+            return
+        self.marca_a_trabajo(t)
+        grupo_ = next((j for j in t.jugadores if j.incluido and getattr(j.puntos, "grupo", None)), None)
+        d = Revision(t, self, t.productos[0], grupo_.id if grupo_ else None, preajustes=True)
+        d.exec()
+        self.tras_revision()
 
     def revisar(self):
         self.trabajo.productos = self.productos_elegidos()
@@ -1174,12 +1869,16 @@ class Ventana(QMainWindow):
             caja.addButton("Cancelar", QMessageBox.RejectRole)
             caja.exec()
             if caja.clickedButton() == nueva:
-                n = 2
+                # la versión nueva va en una carpeta aparte dentro de la de resultados; el nombre
+                # del equipo no cambia (antes pasaba a «EQUIPO (2)» y salía así en todos los archivos)
                 base = t.carpeta_equipo
+                if re.fullmatch(re.escape(t.equipo) + r" \(\d+\)", os.path.basename(base.rstrip("/\\"))):
+                    base = os.path.dirname(base.rstrip("/\\"))   # ya era una versión: la siguiente, al lado
+                n = 2
                 while os.path.exists(os.path.join(base, f"{t.equipo} ({n})")):
                     n += 1
-                # la versión nueva va en una carpeta aparte dentro de la de resultados
-                t.carpeta_salida, t.subcarpeta, t.equipo = base, True, f"{t.equipo} ({n})"
+                t.carpeta_salida, t.subcarpeta = os.path.join(base, f"{t.equipo} ({n})"), False
+                self.actualizar_salida()
             elif caja.clickedButton() != sob:
                 return
         self.en_segundo_plano(lambda prog: motor.generar(t, prog), self.generado)
@@ -1197,6 +1896,10 @@ class Ventana(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(self.trabajo.carpeta_equipo))
 
     def en_segundo_plano(self, fn, al_terminar):
+        if self.ocupado():
+            # nunca dos trabajos a la vez: sustituir el hilo que aún trabaja cerraba el programa
+            QMessageBox.information(self, "Trabajando", "Espera a que termine lo que está haciendo el programa.")
+            return
         self.activar(False)
         self.barra.show()
         self._al_terminar = al_terminar

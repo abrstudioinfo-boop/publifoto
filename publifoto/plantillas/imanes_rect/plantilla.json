@@ -1,0 +1,65 @@
+{
+  "id": "imanes_rect",
+  "nombre": "IMANES RECTANGULARES",
+  "tipo": "raster",
+  "color": "RGB",
+  "lienzo": [
+    1772,
+    1181
+  ],
+  "ppp": 300,
+  "fondo_color": [
+    255,
+    255,
+    255
+  ],
+  "huecos": [
+    {
+      "rect": [
+        0,
+        0,
+        886,
+        1002
+      ],
+      "jugador": 0
+    },
+    {
+      "rect": [
+        886,
+        0,
+        1772,
+        1002
+      ],
+      "jugador": 1
+    }
+  ],
+  "jugadores_por_hoja": 2,
+  "encuadre": {
+    "margen": 0.1,
+    "alto_rel": 4.73,
+    "centro": 0.0,
+    "referencia": "mixto"
+  },
+  "franja": {
+    "y": 1002,
+    "linea": 18,
+    "x_texto": 415,
+    "x_logo": 782,
+    "lado_logo": 106,
+    "centro_y": 1088,
+    "alto_letra": 47,
+    "ancho_max_texto": 600,
+    "fuente": "InterTight-Bold.ttf",
+    "color": "#72B9E1"
+  },
+  "encima": [],
+  "impresion": [
+    "jpg"
+  ],
+  "editable": "psd",
+  "archivo": "IMANES RECTANGULARES {EQUIPO} {N}",
+  "excluir": [
+    "entrenador",
+    "equipo"
+  ]
+}

@@ -33,9 +33,52 @@ def ruta_fuente(nombre):
 
 def carpeta_plantillas_usuario():
     """Plantillas actualizadas desde el programa (botón «Actualizar plantilla…»):
-    tienen preferencia sobre las que vienen dentro del programa."""
+    tienen preferencia sobre las que vienen dentro del programa. Las de básquet, en su
+    propia carpeta (deporte.py)."""
+    from . import deporte
     from .club import carpeta_datos
-    return os.path.join(carpeta_datos(), "plantillas")
+    return deporte.carpeta(os.path.join(carpeta_datos(), "plantillas"))
+
+
+class PlantillaQueFalta(ValueError):
+    """En básquet, un producto cuya plantilla todavía no se ha subido."""
+
+    def __init__(self, id_):
+        self.id = id_
+        super().__init__(f"Falta subir la plantilla de básquet de {NOMBRES.get(id_, id_)} "
+                         "(botón «Plantillas»).")
+
+
+# los productos del programa (los de fábrica, de fútbol): en básquet son los mismos, con
+# sus plantillas subidas por el usuario
+NOMBRES = {"15x20": "15 X 20 CON LOGO", "cartas": "CARTAS", "imanes": "IMANES REDONDOS",
+           "imanes_rect": "IMANES RECTANGULARES", "llaveros": "LLAVEROS",
+           "pared": "CALENDARIOS PARED", "sobremesa": "CALENDARIOS SOBREMESA"}
+
+
+# plantillas sin nada del deporte dibujado: sirven igual en básquet
+SIN_DIBUJO = ("llaveros", "imanes_rect")   # los imanes rectangulares los dibuja el programa
+
+
+def ids_productos():
+    return sorted(d for d in os.listdir(PLANTILLAS) if os.path.exists(os.path.join(PLANTILLAS, d, "plantilla.json")))
+
+
+def disponible(id_):
+    """¿Se puede usar el producto en el deporte actual? (en básquet, si se ha subido su plantilla)"""
+    try:
+        carpeta_plantilla(id_)
+        return True
+    except PlantillaQueFalta:
+        return False
+
+
+def plantilla_fabrica(id_):
+    """La plantilla de fútbol que viene con el programa (medidas de referencia)."""
+    with open(os.path.join(PLANTILLAS, id_, "plantilla.json"), encoding="utf-8") as f:
+        p = json.load(f)
+    p["_carpeta"] = os.path.join(PLANTILLAS, id_)
+    return p
 
 
 # versión de cada plantilla del programa: sube cuando cambia cómo se prepara o qué saca.
@@ -43,7 +86,7 @@ def carpeta_plantillas_usuario():
 # anterior no se usa tal cual: con el encuadre cambiado se pasa a la nueva con su encuadre;
 # una actualizada con un archivo propio deja paso a la del programa hasta que se vuelva
 # a actualizar (se prepararía distinto: sombra, línea dorada, recorte...).
-REVISION = {"cartas": 4, "pared": 2, "imanes": 2}
+REVISION = {"cartas": 5, "pared": 2, "imanes": 2}     # cartas 5: las 8 plantillas de 2027 en CMYK
 
 
 def _revision(carpeta):
@@ -81,8 +124,17 @@ def _al_dia(id_, propia):
 
 
 def carpeta_plantilla(id_):
+    from . import deporte
     fabrica = os.path.join(PLANTILLAS, id_)
     propia = os.path.join(carpeta_plantillas_usuario(), id_)
+    if not deporte.es_futbol():
+        # básquet: solo la subida por el usuario; nunca la de fútbol en su lugar (salvo las
+        # que no llevan nada de fútbol dibujado, como los llaveros: fondo gris y huecos)
+        if os.path.exists(os.path.join(propia, "plantilla.json")):
+            return propia
+        if id_ in SIN_DIBUJO:
+            return fabrica
+        raise PlantillaQueFalta(id_)
     if not os.path.exists(os.path.join(propia, "plantilla.json")):
         return fabrica
     if not propia_anterior(id_):
@@ -108,7 +160,9 @@ def cargar_plantilla(id_):
         # actualizadas antes de que fuera así)
         p.setdefault("un_archivo", "CARTAS {EQUIPO}")
         p.setdefault("pdf_copias", {"jugador": 1})
-    if id_ == "cartas" and os.path.normcase(carpeta) != os.path.normcase(os.path.join(PLANTILLAS, id_)):
+    from . import deporte
+    if id_ == "cartas" and deporte.es_futbol() and \
+            os.path.normcase(carpeta) != os.path.normcase(os.path.join(PLANTILLAS, id_)):
         _cartas_del_programa(p)
     return p
 
@@ -187,8 +241,8 @@ def colocacion(plantilla, jugadores):
 
 
 def lista_plantillas():
-    return [cargar_plantilla(d) for d in sorted(os.listdir(PLANTILLAS))
-            if os.path.exists(os.path.join(PLANTILLAS, d, "plantilla.json"))]
+    """Las plantillas que se pueden usar en el deporte actual (en básquet, las subidas)."""
+    return [cargar_plantilla(d) for d in ids_productos() if disponible(d)]
 
 
 def textos_marca(marca):
@@ -222,14 +276,32 @@ def giro_total(jugador, plantilla=None):
 
 
 def puntos_y_giro(jugador, plantilla=None):
-    """Puntos del jugador ya enderezado con su giro (o los originales si no se gira).
-    Las correcciones de la silueta con la cara se vuelven a aplicar sobre la foto girada."""
+    """Puntos del jugador ya enderezado con su giro (o los originales si no se gira), con
+    sus pelotas (básquet) en la foto girada."""
+    p, giro = _puntos_y_giro(jugador, plantilla)
+    from . import pelota
+    bolas = pelota.de_jugador(jugador)
+    if bolas or getattr(p, "pelotas", None):
+        from dataclasses import replace
+        p = replace(p, pelotas=pelota.girar(bolas, giro, p.ancho, p.alto) or None)
+    return p, giro
+
+
+def _puntos_y_giro(jugador, plantilla=None):
+    """Las correcciones de la silueta con la cara se vuelven a aplicar sobre la foto girada."""
     from .revision import corregir_puntos, marcas_de
     giro = giro_total(jugador, plantilla)
     if not giro:
         return jugador.puntos, giro
     p = girada(jugador.ruta, jugador.puntos, giro)
     m = marcas_de(jugador, giro)
+    if getattr(jugador.puntos, "grupo", None):
+        # foto de dos: los dos juntos, medidos otra vez sobre la foto girada
+        from . import grupo
+        from .analisis import silueta
+        q = grupo.puntos(p, m, silueta(jugador.ruta, giro)) if m is not None else None
+        if q is not None:
+            return q, giro
     if m is not None:
         p, _ = corregir_puntos(p, m)
     return p, giro
@@ -241,7 +313,7 @@ def foto_recortada(jugador, plantilla, tam, ajuste=None, recorte=False):
     sobre la foto enderezada: mismas medidas que el resto de jugadores."""
     enc = encuadre.Encuadre(**plantilla["encuadre"])
     puntos, giro = puntos_y_giro(jugador, plantilla)
-    caja = encuadre.calcular(puntos, tam[0] / tam[1], enc, ajuste)
+    caja = encuadre.calcular(puntos, tam[0] / tam[1], enc, ajuste, encuadre.zona(plantilla))
     ruta = jugador.ruta_recorte if recorte else jugador.ruta
     im = abrir(ruta)
     perfil = None
@@ -343,6 +415,8 @@ def raster(plantilla, jugadores, equipo, ajustes, n_hoja=1, marca=None):
         if cmyk:
             foto = color.a_cmyk(foto)
         capas.append((j.nombre, foto, None, x0c, y0c))
+    if plantilla.get("franja"):
+        capas += franja(plantilla, marca)
     capas += _encima(plantilla, marca)
     final = capas[0][1].copy()
     for nombre, im, alfa, x, y in capas[1:]:
@@ -353,6 +427,61 @@ def raster(plantilla, jugadores, equipo, ajustes, n_hoja=1, marca=None):
         else:
             final.paste(im, (x, y), alfa)
     return final, capas
+
+
+def color_hex(texto, defecto=None):
+    """«#72B9E1» (o «72b9e1») -> (114, 185, 225); None si no es un color."""
+    t = (texto or "").strip().lstrip("#")
+    if len(t) == 3:
+        t = "".join(c * 2 for c in t)
+    try:
+        return tuple(int(t[i:i + 2], 16) for i in (0, 2, 4)) if len(t) == 6 else defecto
+    except ValueError:
+        return defecto
+
+
+def letras_para(fondo):
+    """Letras oscuras sobre un color claro y blancas sobre uno oscuro."""
+    r, g, b = fondo
+    return (16, 24, 40) if 0.299 * r + 0.587 * g + 0.114 * b > 150 else (255, 255, 255)
+
+
+def franja(plantilla, marca=None):
+    """Imanes rectangulares (básquet): debajo de cada foto, la línea oscura y la franja del color
+    del equipo con el nombre del club y el escudo. Devuelve las capas (una por imán)."""
+    from PIL import ImageDraw, ImageFont
+    marca = marca or {}
+    f = plantilla["franja"]
+    W, H = plantilla["lienzo"]
+    color_f = color_hex(marca.get("color_iman"), None) or color_hex(f.get("color"), (114, 185, 225))
+    letras = color_hex(marca.get("color_letras"), None) or letras_para(color_f)
+    linea = letras if sum(letras) < 200 else (0, 0, 0)
+    texto = (marca.get("club") or "").strip()
+    escudo = marca.get("escudo")
+    capas = []
+    for i, h in enumerate(plantilla["huecos"]):
+        x0, _, x1, _ = [int(round(v)) for v in h["rect"]]
+        im = Image.new("RGBA", (x1 - x0, H - f["y"]), color_f + (255,))
+        d = ImageDraw.Draw(im)
+        d.rectangle((0, 0, x1 - x0, f["linea"] - 1), fill=linea + (255,))
+        if texto:
+            # del tamaño de la plantilla; si el nombre es largo, más pequeño hasta que quepa
+            tam = int(f["alto_letra"] / 0.70)
+            while True:
+                fuente = ImageFont.truetype(ruta_fuente(f["fuente"]), tam)
+                caja = d.textbbox((0, 0), texto, font=fuente)
+                if caja[2] - caja[0] <= f["ancho_max_texto"] or tam <= 20:
+                    break
+                tam -= 2
+            cy = f["centro_y"] - f["y"]
+            d.text((f["x_texto"], cy), texto, font=fuente, fill=letras + (255,), anchor="mm")
+        if escudo and os.path.exists(escudo):
+            from .club import ajustado
+            lado = f["lado_logo"]
+            logo = ajustado(escudo, (lado, lado))
+            im.alpha_composite(logo, (int(f["x_logo"] - lado / 2), int(f["centro_y"] - f["y"] - lado / 2)))
+        capas.append((f"Franja {i + 1}", im, None, x0, f["y"]))
+    return capas
 
 
 def guardar_raster(im, ruta_sin_ext, formato, ppp=300):

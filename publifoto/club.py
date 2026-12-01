@@ -30,7 +30,33 @@ def carpeta_datos():
 
 
 def carpeta_logos():
-    return os.path.join(carpeta_datos(), "logos")
+    """Los escudos del deporte actual: cada deporte tiene su lista (deporte.py)."""
+    from . import deporte
+    return deporte.carpeta(os.path.join(carpeta_datos(), "logos"))
+
+
+def ruta_logo(ruta):
+    """El escudo de un proyecto guardado: si ya no está en la lista (se cambió la lista de
+    escudos), el que se guardó aparte al cambiarla."""
+    if not ruta or os.path.exists(ruta):
+        return ruta
+    aparte = os.path.join(os.path.dirname(ruta) + "_anteriores", os.path.basename(ruta))
+    return aparte if os.path.exists(aparte) else ruta
+
+
+def poner_lista(carpeta):
+    """La lista de escudos del deporte actual pasa a ser la de 'carpeta': los que había se
+    guardan aparte («logos_anteriores»), sin borrarlos, para los proyectos que los usaban.
+    Devuelve los nombres de la lista nueva."""
+    import shutil
+    actual = carpeta_logos()
+    if os.path.isdir(actual):
+        aparte = actual + "_anteriores"
+        os.makedirs(aparte, exist_ok=True)
+        for f in os.listdir(actual):
+            if f.lower().endswith(".png"):
+                shutil.move(os.path.join(actual, f), os.path.join(aparte, f))
+    return importar_logos(carpeta)
 
 
 def _nombres():
@@ -58,7 +84,9 @@ def importar_logos(carpeta):
     for f in sorted(os.listdir(carpeta)):
         if not f.lower().endswith(EXTENSIONES) or f.startswith("."):
             continue
-        nombre = os.path.splitext(f)[0].strip()
+        # las tildes siempre igual (los Mac las guardan como letra + acento suelto)
+        import unicodedata
+        nombre = unicodedata.normalize("NFC", os.path.splitext(f)[0].strip())
         try:
             im = Image.open(os.path.join(carpeta, f))
             im.load()
@@ -107,6 +135,31 @@ def ajustado(ruta, tam, fondo=(0, 0, 0, 0)):
     return lienzo
 
 
+def color_principal(ruta):
+    """El color más vivo y repetido del escudo («#RRGGBB»), para proponer el de la franja de
+    los imanes rectangulares (sin blancos, negros ni grises)."""
+    import numpy as np
+    try:
+        im = Image.open(ruta).convert("RGBA")
+    except OSError:
+        return ""
+    im.thumbnail((120, 120))
+    a = np.asarray(im).reshape(-1, 4).astype(int)
+    a = a[a[:, 3] > 200][:, :3]
+    if not len(a):
+        return ""
+    mx, mn = a.max(1), a.min(1)
+    vivos = a[(mx - mn > 60) & (mx > 60)]
+    if len(vivos) < 20:
+        return ""
+    q = (vivos // 24) * 24 + 12
+    vals, n = np.unique(q, axis=0, return_counts=True)
+    r, g, b = vals[n.argmax()]
+    m = (q == vals[n.argmax()]).all(1)
+    r, g, b = vivos[m].mean(0).round().astype(int)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
 def texto_guardado(nombre):
     """El nombre del club guardado para ese escudo, o None."""
     return _nombres().get(nombre)
@@ -131,3 +184,38 @@ def temporada_actual(hoy=None):
     hoy = hoy or datetime.date.today()
     a = hoy.year if hoy.month >= 7 else hoy.year - 1
     return f"{a % 100:02d}/{(a + 1) % 100:02d}"
+
+
+# palabras que no dicen de qué club es un escudo ni una carpeta
+_GENERICAS = {"cf", "fc", "cd", "ud", "ue", "ce", "club", "futbol", "logo", "escut", "escudo", "vector",
+              "rgb", "cmyk", "color", "bo", "nou", "de", "del", "la", "el", "les", "els", "i", "y", "png",
+              "arregladas", "arreglades", "equips", "equipos", "per", "fotos"}
+
+
+def _palabras(texto):
+    import unicodedata
+    t = unicodedata.normalize("NFKD", texto or "").encode("ascii", "ignore").decode().lower()
+    t = "".join(ch if ch.isalnum() else " " for ch in t)
+    return [w for w in t.split() if len(w) >= 3 and w not in _GENERICAS and not w.isdigit()]
+
+
+def adivinar_escudo(ruta, nombres):
+    """El escudo (uno de 'nombres') del club al que parece pertenecer la carpeta 'ruta', por
+    las palabras de sus carpetas (BATEA, TORTOSA...), o None si ninguno encaja."""
+    en_ruta = set()
+    for parte in os.path.normpath(ruta).split(os.sep):
+        en_ruta.update(_palabras(parte))
+    mejor, puntos = None, 0
+    for nombre in nombres:
+        ws = _palabras(nombre)
+        if "basquet" in ws and "basquet" not in en_ruta:
+            continue     # el escudo de básquet no va con un equipo de fútbol del mismo pueblo
+        p = sum(len(w) for w in ws if w in en_ruta)
+        if p > puntos:
+            mejor, puntos = nombre, p
+    return mejor
+
+
+def claves_carpeta(ruta):
+    """Las palabras de las carpetas de 'ruta', para recordar qué escudo se eligió para ellas."""
+    return [w for parte in os.path.normpath(ruta).split(os.sep) for w in _palabras(parte)]
