@@ -13,9 +13,9 @@ from . import productos
 
 # qué archivo pide cada plantilla
 ACTUALIZABLES = {
-    "sobremesa": ("Calendario de sobremesa", "PDF exportado de InDesign (*.pdf)",
-                  "El PDF del calendario con las fotos de ejemplo. El .indd no se puede leer sin "
-                  "Adobe: en InDesign, Archivo > Exportar > PDF para impresión."),
+    "sobremesa": ("Calendario de sobremesa", "InDesign o PDF (*.indd *.pdf)",
+                  "El InDesign (.indd) del calendario con las fotos de ejemplo, o su PDF. El .indd lo pasa a PDF "
+                  "el InDesign del ordenador; si no hay InDesign, expórtalo antes: Archivo > Exportar > Adobe PDF."),
     "imanes": ("Imanes", "Illustrator o PDF (*.ai *.pdf)",
                "El .ai de los imanes con las fotos de ejemplo y el texto «S10 A» del equipo."),
     "pared": ("Calendario de pared", "TIFF con capas (*.tif *.tiff)",
@@ -29,7 +29,7 @@ ACTUALIZABLES = {
 }
 
 
-EXTENSIONES = {"sobremesa": (".pdf",), "imanes": (".ai", ".pdf"), "pared": (".tif", ".tiff"),
+EXTENSIONES = {"sobremesa": (".pdf", ".indd"), "imanes": (".ai", ".pdf"), "pared": (".tif", ".tiff"),
                "15x20": (".tif", ".tiff"), "cartas": (".tif", ".tiff")}
 
 ORIGINAL = "La que viene con el programa"
@@ -160,7 +160,31 @@ def _misma_medida(id_, p, carpeta):
 
 def actualizar(id_, origen, progreso=print):
     """Prepara la plantilla id_ desde 'origen' (en cartas, uno o varios TIFF), la prueba y la
-    pone en uso. Devuelve un resumen; si algo falla lanza ValueError y deja la que había."""
+    pone en uso. Devuelve un resumen; si algo falla lanza ValueError y deja la que había.
+    El sobremesa puede venir en InDesign (.indd): lo pasa a PDF el InDesign del ordenador."""
+    if id_ == "sobremesa" and isinstance(origen, str) and origen.lower().endswith(".indd"):
+        from . import deporte as _dep
+        from . import indesign
+        if _dep.es_futbol() and es_de_basquet(origen):
+            raise ValueError(f"«{os.path.basename(origen)}» es de básquet (lleva «CB» en el nombre): súbela en la "
+                             "pestaña de las plantillas de básquet.")
+        if not os.path.isfile(origen) or os.path.getsize(origen) < 1024:
+            raise ValueError(f"«{os.path.basename(origen)}» no se encuentra o está vacío.")
+        try:
+            pdf, avisos = indesign.a_pdf(origen, progreso)
+        except indesign.SinInDesign:
+            raise ValueError("Este ordenador no tiene InDesign, así que el .indd no se puede leer. En un ordenador "
+                             "con InDesign: Archivo > Exportar > Adobe PDF (impresión), y sube ese PDF.") from None
+        try:
+            r = _actualizar(id_, pdf, progreso, archivo=os.path.basename(origen))
+        finally:
+            shutil.rmtree(os.path.dirname(pdf), ignore_errors=True)
+        r["avisos"] = ["Pasado a PDF con InDesign"] + [f"InDesign: {a}" for a in avisos] + r["avisos"]
+        return r
+    return _actualizar(id_, origen, progreso)
+
+
+def _actualizar(id_, origen, progreso=print, archivo=None):
     from .comprobar import prueba_completa
     from .herramientas import preparar_plantillas
     if id_ not in ACTUALIZABLES:
@@ -170,7 +194,7 @@ def actualizar(id_, origen, progreso=print):
         raise ValueError("No se ha elegido ningún archivo.")
     if len(origenes) > 1 and id_ != "cartas":
         raise ValueError("Elige un solo archivo.")
-    if any(o.lower().endswith(".indd") for o in origenes):
+    if any(o.lower().endswith(".indd") for o in origenes) and id_ != "sobremesa":
         raise ValueError(ACTUALIZABLES[id_][2])
     for o in origenes:
         ext = os.path.splitext(o)[1].lower()
@@ -182,6 +206,11 @@ def actualizar(id_, origen, progreso=print):
             raise ValueError(f"No se encuentra el archivo «{os.path.basename(o)}».")
         if os.path.getsize(o) < 1024:
             raise ValueError(f"«{os.path.basename(o)}» está vacío o no se ha copiado entero.")
+    from . import deporte as _dep
+    if _dep.es_futbol() and any(es_de_basquet(o) for o in origenes):
+        # nunca una plantilla de básquet en el sitio de la de fútbol
+        raise ValueError(f"«{os.path.basename(origenes[0])}» es de básquet (lleva «CB» en el nombre): pasa a "
+                         "Básquet para subirla.")
     base = productos.carpeta_plantillas_usuario()
     os.makedirs(base, exist_ok=True)
     nueva, final, anterior = (os.path.join(base, n) for n in (f"_nueva_{id_}", id_, f"_anterior_{id_}"))
@@ -246,7 +275,7 @@ def actualizar(id_, origen, progreso=print):
         shutil.rmtree(carpeta_prueba, ignore_errors=True)
         raise ValueError("La plantilla nueva no genera bien el producto: se sigue usando la anterior.")
     with open(os.path.join(final, "actualizada.json"), "w", encoding="utf-8") as f:
-        json.dump({"archivo": ", ".join(os.path.basename(o) for o in origenes),
+        json.dump({"archivo": archivo or ", ".join(os.path.basename(o) for o in origenes),
                    "fecha": datetime.date.today().strftime("%d/%m/%Y")}, f, ensure_ascii=False)
     shutil.rmtree(anterior, ignore_errors=True)
     avisos = list(avisos_prep)
@@ -289,6 +318,19 @@ def encuadre_del_ejemplo(origen):
         q, _ = corregir_puntos(p, m)
         enc = {"margen": round(float(q.cabeza), 4), "alto_rel": round(float(1 / q.alto_cabeza), 3),
                "centro": round(float(0.5 - (q.cara_x + q.cuerpo_x) / 2), 4), "referencia": "mixto"}
+        # básquet: a qué altura lleva la pelota el jugador de ejemplo (la guía de la pelota)
+        try:
+            import numpy as np
+            from . import pelota
+            peq = im.copy()
+            peq.thumbnail((1024, 1024))
+            bolas = pelota.detectar_imagen(np.asarray(peq), q.alto_cabeza, None, cuello=q.cuello, manos=[])
+            if bolas and bolas[0]["borde"] >= pelota.BORDE_SEGURA:
+                by = float(bolas[0]["pelota"][1])
+                if 2.0 <= (by - q.cabeza) / q.alto_cabeza <= 4.5:
+                    enc["pelota"] = round(by, 4)
+        except Exception:
+            pass
     except Exception:
         return None
     finally:
@@ -298,13 +340,32 @@ def encuadre_del_ejemplo(origen):
     return enc
 
 
+def es_de_basquet(archivo):
+    """¿Es una plantilla de básquet? Lo dice el nombre: «CB» (club de bàsquet) como palabra
+    («CB AMPOSTA 15x20.tif», «15X20_CB.tif», «C.B. Cantaires.tif») o «básquet»/«basket», en el
+    archivo o en las dos carpetas que lo contienen («CB CANTAIRES/Masculí/BONA.tif»)."""
+    import re
+    import unicodedata
+    ruta = os.path.normpath(os.path.abspath(archivo))
+    partes = [os.path.splitext(os.path.basename(ruta))[0]] + ruta.split(os.sep)[-3:-1]
+    for t in partes:
+        plano = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
+        # «CB» suelto, pegado delante o detrás del club («CBAMPOSTA», «AMPOSTACB»), «C.B.», «C B»
+        if re.search(r"(^|[^a-z])c\.?\s?b\.?($|[^a-z])|(^|[^a-z])c\.?b|cb($|[^a-z])|basquet|basket", plano):
+            return True
+    return False
+
+
 def reconocer(archivo):
     """¿De qué producto es este archivo? (para subir varios a la vez sin decir cuál es cuál).
     Devuelve (id del producto o None, explicación)."""
     ext = os.path.splitext(archivo)[1].lower()
     nombre = os.path.basename(archivo)
     if ext == ".indd":
-        return None, ACTUALIZABLES["sobremesa"][2]
+        import re
+        if re.search(r"clauer|llaver|llavero", nombre, re.I):
+            return "llaveros", "no hace falta subirla: los llaveros usan la misma plantilla que en fútbol"
+        return "sobremesa", "InDesign: calendario de sobremesa (se pasa a PDF con InDesign)"
     if ext == ".ai":
         return "imanes", "Illustrator: imanes"
     if ext == ".pdf":
@@ -340,8 +401,8 @@ def reconocer(archivo):
         if mejor:
             return mejor[0], f"TIFF de {W} x {H} px: {ACTUALIZABLES[mejor[0]][0].lower()}"
         if abs(W / H - 1772 / 1181) < 0.02:
-            return None, ("imanes rectangulares: no hace falta subir la plantilla, los dibuja el programa (el color "
-                          "de la franja se elige en «Club»)")
+            return "imanes_rect", ("no hace falta subirla: los imanes rectangulares los dibuja el programa (el color "
+                                   "de la franja se elige en «Club»)")
         if W > H:
             return None, "foto de equipo: el programa todavía no hace este producto"
         return None, f"TIFF de {W} x {H} px, que no es la medida de ningún producto"
@@ -355,7 +416,9 @@ def actualizar_varios(archivos, progreso=print):
     por_producto, salida = {}, []
     for a in archivos:
         id_, por_que = reconocer(a)
-        if id_ is None:
+        if id_ in ("imanes_rect", "llaveros"):
+            salida.append(([a], id_, True, por_que))      # no es un fallo: no se necesita
+        elif id_ is None:
             salida.append(([a], None, False, por_que))
         else:
             por_producto.setdefault(id_, []).append(a)

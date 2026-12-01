@@ -180,16 +180,33 @@ def media_hoja(origen, destino, x_corte):
                 quedan.append(b)
         d.update_stream(xref, "".join(quedan).encode("latin1"))
     d.save(destino, garbage=4, deflate=True)
-    # comprobación: la parte que se queda debe verse idéntica al fondo completo
+    if _media_hoja_mal(origen, destino, x_corte) is None:
+        return
+    # el diseño viene en un solo bloque para las dos mitades (por ejemplo, exportado de otro
+    # InDesign): se borra la mitad derecha con el borrado de PyMuPDF (quita del archivo los
+    # textos, imágenes y trazados de esa zona, también dentro de los formularios)
+    d = fitz.open(origen)
+    pg = d[0]
+    pg.add_redact_annot(fitz.Rect(x_corte, -10, pg.rect.width + 10, pg.rect.height + 10))
+    pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                        text=fitz.PDF_REDACT_TEXT_REMOVE)
+    d.save(destino, garbage=4, deflate=True)
+    mal = _media_hoja_mal(origen, destino, x_corte)
+    if mal:
+        raise ValueError(f"media hoja incorrecta: diferencia izquierda {mal[0]}, píxeles a la derecha {mal[1]}")
+
+
+def _media_hoja_mal(origen, destino, x_corte):
+    """Comprobación: la parte que se queda debe verse idéntica al fondo completo y la otra,
+    vacía. None si está bien; si no, (diferencia a la izquierda, píxeles a la derecha)."""
     a = fitz.open(origen)[0].get_pixmap(dpi=60, colorspace=fitz.csRGB)
     b = fitz.open(destino)[0].get_pixmap(dpi=60, colorspace=fitz.csRGB)
     A = np.frombuffer(a.samples, np.uint8).reshape(a.height, a.width, 3).astype(int)
     B = np.frombuffer(b.samples, np.uint8).reshape(b.height, b.width, 3).astype(int)
     c = int(x_corte / 72 * 60)
-    dif_izq = np.abs(A[:, :c - 2] - B[:, :c - 2]).max()
-    resto_der = (B[:, c + 2:] < 245).any(2).sum()
-    if dif_izq > 8 or resto_der:
-        raise ValueError(f"media hoja incorrecta: diferencia izquierda {dif_izq}, píxeles a la derecha {resto_der}")
+    dif_izq = int(np.abs(A[:, :c - 2] - B[:, :c - 2]).max())
+    resto_der = int((B[:, c + 2:] < 245).any(2).sum())
+    return (dif_izq, resto_der) if dif_izq > 8 or resto_der else None
 
 
 def _caja_trazado(bloque):

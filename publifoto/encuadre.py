@@ -18,6 +18,29 @@ class Encuadre:
     alto_rel: float
     centro: float = 0.0
     referencia: str = "mixto"
+    # básquet: a qué altura del hueco va el centro de la pelota (fracción del alto). Con el pelo
+    # en 'margen' y la pelota aquí, todos salen colocados igual aunque uno sea más alto o la
+    # lleve más arriba. None: la de siempre (K_PELOTA cabezas por debajo del pelo)
+    pelota: float = None
+
+    def altura_pelota(self):
+        """La guía de la pelota (fracción del alto del hueco): la puesta a mano o, si no, a K_PELOTA
+        cabezas del pelo. Nunca tan abajo que la pelota no quepa entera con su margen."""
+        g = self.pelota if self.pelota is not None else self.margen + K_PELOTA / self.alto_rel
+        # con la pelota en g, su radio en el hueco es R*(g - margen)/K: el borde + el aire, dentro
+        limite = (1 - AIRE_PELOTA + R_PELOTA * self.margen / K_PELOTA) / (1 + R_PELOTA / K_PELOTA)
+        return min(g, limite)
+
+
+# básquet: el centro de la pelota suele estar a unas 3 alturas de cabeza (pelo-cuello) por debajo
+# del pelo (medido en fotos de equipo: de 2,75 a 3,2). Para que todos la lleven a la misma altura
+# cada jugador se hace un poco más grande o más pequeño, como mucho un TOLERANCIA_PELOTA (así no se
+# nota de uno a otro); lo que no llegue a compensar queda muy cerca
+K_PELOTA = 3.05
+R_PELOTA = 0.56          # radio de la pelota, en alturas de cabeza (medido: de 0,50 a 0,56)
+TOLERANCIA_PELOTA = 0.18
+AIRE_PELOTA = 0.04       # margen de la pelota hasta el borde de lo que se ve (fracción del hueco)
+DESPLAZAR_PELOTA = 0.12  # cuánto se puede mover de lado (fracción del ancho) para que quepa la pelota
 
 
 @dataclass
@@ -40,7 +63,8 @@ def zona(plantilla):
     from .grupo import aire
     id_ = plantilla.get("id")
     z = {"aire": aire(id_), "margen_grupo": preajustes.grupo(id_).get("margen"),
-         "preajuste_solo": preajustes.solo(id_), "aire_pelota": preajustes.pelota(id_)}
+         "preajuste_solo": preajustes.solo(id_), "aire_pelota": preajustes.pelota(id_),
+         "aire_pelota_grupo": preajustes.pelota(id_, grupo=True)}
     h = next((h for h in plantilla.get("huecos", []) if "circulo" in h), None)
     if h is None:
         return z
@@ -73,6 +97,7 @@ def calcular(p, aspecto, enc, ajuste=None, zona=None):
         # los dos centrados en lo que se ve del hueco
         cx = gx + (0.5 - zc) * ancho
     else:
+        alto = _alto_con_pelota(p, enc, alto)
         alto /= ajuste.get("zoom", 1.0)
         ancho = alto * aspecto
         ref = p.cara_x if enc.referencia == "cara" else (p.cara_x + p.cuerpo_x) / 2
@@ -85,7 +110,30 @@ def calcular(p, aspecto, enc, ajuste=None, zona=None):
     return Caja(cx - ancho / 2, y0, cx + ancho / 2, y0 + alto)
 
 
-AIRE_PELOTA = 0.04     # margen de la pelota hasta el borde de lo que se ve (fracción del hueco)
+def pelota_principal(p):
+    """La pelota que manda en la colocación (la más clara: la primera), o None."""
+    bolas = getattr(p, "pelotas", None)
+    return bolas[0] if bolas else None
+
+
+def _alto_con_pelota(p, enc, alto):
+    """Básquet, jugador solo: el alto del recorte para que, con el pelo en su sitio, el centro de
+    la pelota caiga a la altura de la guía (enc.altura_pelota). Se compensa como mucho un
+    TOLERANCIA_PELOTA arriba o abajo del tamaño normal, para que no se note entre jugadores."""
+    b = pelota_principal(p)
+    if b is None:
+        return alto
+    hc = p.alto_cabeza * p.alto
+    dist = (b[1] - p.cabeza) * p.alto            # del pelo al centro de la pelota (px)
+    hueco = enc.altura_pelota() - enc.margen     # lo mismo en fracción del recorte
+    if dist < 0.8 * hc or hueco <= 0.05:         # pelota a la altura de la cara: no es para esto
+        return alto
+    # el tamaño de un jugador normal sale de las dos guías (sin guía puesta a mano, es el de
+    # siempre: la guía está a K_PELOTA cabezas del pelo), y cada uno se compensa para llevar su
+    # pelota a la guía
+    base = K_PELOTA * hc / hueco
+    objetivo = dist / hueco
+    return min(base * (1 + TOLERANCIA_PELOTA), max(base * (1 - TOLERANCIA_PELOTA), objetivo))
 
 
 def _con_pelotas(p, cx, y0, alto, aspecto, zona):
@@ -93,11 +141,26 @@ def _con_pelotas(p, cx, y0, alto, aspecto, zona):
     pelota se vea entera con su margen (el del preajuste si lo hay), sin mover el pelo de
     su altura ni el centro."""
     from .grupo import visible
-    aire = (zona or {}).get("aire_pelota") or AIRE_PELOTA
+    # el de los solos y el de las fotos de dos van aparte (uno no mueve al otro)
+    aire = (zona or {}).get("aire_pelota_grupo" if getattr(p, "grupo", None) else "aire_pelota") or AIRE_PELOTA
     W, H = p.ancho, p.alto
     top = p.cabeza * H
     arriba = (top - y0) / alto                    # el pelo, a esta fracción del recorte
     bolas = [(bx * W, by * H, br * H) for bx, by, br in p.pelotas]
+    # si la pelota se sale por un lado, antes que alejar al jugador (cambiaría su tamaño) se le
+    # mueve un poco hacia el otro lado, como mucho DESPLAZAR_PELOTA del ancho
+    ancho0 = alto * aspecto
+    falta = 0.0
+    for bx, by, br in bolas:
+        vis = visible(zona, min(1.0, max(0.0, (by - y0) / alto)))
+        i, d = vis if vis else (0.5, 0.5)
+        izq, der = cx - (0.5 - i - aire) * ancho0, cx + (d - aire - 0.5) * ancho0
+        if bx - br < izq:
+            falta = min(falta, (bx - br) - izq)
+        elif bx + br > der:
+            falta = max(falta, (bx + br) - der)
+    tope = DESPLAZAR_PELOTA * ancho0
+    cx += max(-tope, min(tope, falta))
 
     def peor(a):
         ancho = a * aspecto

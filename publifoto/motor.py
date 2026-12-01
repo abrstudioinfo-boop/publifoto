@@ -114,10 +114,10 @@ def preparar(trabajo, progreso=print):
     previos = {j.id: j for j in trabajo.jugadores}
     trabajo.jugadores = []
     avisos = []
-    for i, ruta in enumerate(fotos):
-        progreso(f"Analizando {os.path.basename(ruta)} ({i + 1}/{len(fotos)})")
+
+    def una_foto(ruta):
         j = Jugador(ruta=ruta)
-        sin_persona = False
+        suyos, sin_persona = [], False
         try:
             j.puntos = analizar(ruta)
         except ValueError:
@@ -126,25 +126,48 @@ def preparar(trabajo, progreso=print):
             w, h = abrir(ruta).size
             j.puntos = Puntos(w, h, 0.1, 0.2, 0.5, 0.5, 0.9, 0.0)
             sin_persona = True
-            avisos.append(revision.Aviso(j.id, "calidad", "error",
-                                         "No se encuentra a nadie en la foto: queda fuera."))
+            suyos.append(revision.Aviso(j.id, "calidad", "error",
+                                        "No se encuentra a nadie en la foto: queda fuera."))
         if not sin_persona:
-            avisos += revision.preparar_jugador(j)
+            suyos += revision.preparar_jugador(j)
             from . import retoque
-            avisos += retoque.preparar_jugador(j)
-        if j.id in previos:   # respetar lo que el operario ya decidió
-            v = previos[j.id]
-            j.incluido, j.giro, j.sin_giro_auto = v.incluido, v.giro, v.sin_giro_auto
-            j.sin_retoque = v.sin_retoque
-            j.revisados = list(v.revisados)
-            j.pelotas_manual = v.pelotas_manual
-            if v.tipo_manual:
-                j.tipo, j.tipo_manual = v.tipo, True
-        if sin_persona:
-            j.incluido = False
-        j.ruta_recorte = recortes.get(j.nombre)
-        trabajo.jugadores.append(j)
+            suyos += retoque.preparar_jugador(j)
+        return j, suyos, sin_persona
+
+    # varias fotos a la vez (el modelo de la silueta y la pelota aprovechan los núcleos; lo de
+    # MediaPipe va igualmente por su único hilo). El orden y el resultado son los mismos.
+    from .analisis import _rembg
+    _rembg()                     # el modelo se carga una vez, antes de repartir
+    hilos = max(1, min(4, (os.cpu_count() or 2) // 2, len(fotos)))
+    with ThreadPoolExecutor(max_workers=hilos, thread_name_prefix="analisis") as ex:
+        pendientes = [ex.submit(una_foto, r) for r in fotos]
+        for i, (ruta, fu) in enumerate(zip(fotos, pendientes)):
+            progreso(f"Analizando {os.path.basename(ruta)} ({i + 1}/{len(fotos)})")
+            j, suyos, sin_persona = fu.result()
+            avisos += suyos
+            _poner_previos(j, previos, sin_persona, recortes, trabajo)
     progreso("Revisando clasificación...")
+    return _acabar_preparar(trabajo, previos, avisos)
+
+
+def _poner_previos(j, previos, sin_persona, recortes, trabajo):
+    """Lo que el operario ya decidió en esa foto se respeta; y la foto pasa al equipo."""
+    if j.id in previos:
+        v = previos[j.id]
+        j.incluido, j.giro, j.sin_giro_auto = v.incluido, v.giro, v.sin_giro_auto
+        j.sin_retoque = v.sin_retoque
+        j.revisados = list(v.revisados)
+        j.pelotas_manual = v.pelotas_manual
+        if v.tipo_manual:
+            j.tipo, j.tipo_manual = v.tipo, True
+    if sin_persona:
+        j.incluido = False
+    j.ruta_recorte = recortes.get(j.nombre)
+    trabajo.jugadores.append(j)
+
+
+def _acabar_preparar(trabajo, previos, avisos):
+    from . import revision
     avisos += revision.clasificar(trabajo.jugadores)
     # básquet: la pelota solo la llevan los jugadores (los entrenadores salen sin ella)
     tipos = {j.id: j.tipo for j in trabajo.jugadores}

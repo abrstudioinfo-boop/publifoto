@@ -240,14 +240,22 @@ def ajustar_pelotas(med, bolas, col, encima, ventana, aire_pelota):
     """Básquet, jugador solo: se aleja lo justo (desde su escala de siempre) para que cada
     pelota quede entera, por encima de la línea dorada con su margen, dentro de la ventana y
     sin textos encima. bolas: [(cx, cy, r)] en px de la foto."""
+    from .encuadre import DESPLAZAR_PELOTA
     Wc = ventana.shape[1]
     aire = int(aire_pelota * Wc)
     tapa, dentro = _sitio_carta(col, encima, ventana, aire)
     X, Y = _borde_pelotas(bolas)
     s = med["s"]
+    # antes que hacerlo más pequeño, se prueba a moverlo un poco de lado (como mucho
+    # DESPLAZAR_PELOTA del ancho de la foto de la carta): así la pelota sigue a su altura
+    ancho = col["caja"][2] - col["caja"][0]
+    pasos = [0.0] + [v for k in range(1, 7) for v in (k, -k)]
     for _ in range(150):
-        if _pelotas_caben(X, Y, s, med, col, tapa, dentro, aire):
-            break
+        for k in pasos:
+            d = k / 6 * DESPLAZAR_PELOTA * ancho
+            m = dict(med, mid=med["mid"] - d / s)
+            if _pelotas_caben(X, Y, s, m, col, tapa, dentro, aire):
+                return dict(m, s=float(s))
         s *= 0.99
     return dict(med, s=float(s))
 
@@ -262,7 +270,8 @@ def pelotas_en_alfa(rgba, bolas):
         disco = np.zeros(a.shape, np.uint8)
         cv2.circle(disco, (int(round(bx)), int(round(by))), max(1, int(br * 0.98)), 255, -1, cv2.LINE_AA)
         dentro = disco > 128
-        if dentro.any() and (a[dentro] > 128).mean() < 0.9:
+        # (el recorte de con_pelotas ya la lleva, con su borde de verdad: no se tapa con el círculo)
+        if dentro.any() and (a[dentro] > 128).mean() < 0.7:
             disco = cv2.GaussianBlur(disco, (0, 0), 1.5)
             a = np.maximum(a, disco)
             cambio = True
@@ -308,29 +317,89 @@ def ruta_modelo():
     return os.path.join(casa, "models", "birefnet-portrait", MODELO_RETRATO)
 
 
-def _sesion_retrato():
-    global _retrato
-    if _retrato is None:
-        import onnxruntime as ort
-        _retrato = ort.InferenceSession(ruta_modelo(), providers=["CPUExecutionProvider"])
-    return _retrato
+def _sesion_retrato(fondo=False):
+    """El modelo, cargado una vez. Al generar: todos los núcleos menos dos y sin espera activa
+    (medido, es lo más rápido). En segundo plano (fondo=True, mientras el operario encuadra):
+    otra sesión con solo HILOS_FONDO núcleos, para que la ventana y el análisis sigan rápidos."""
+    global _retrato, _retrato_fondo
+    with _cerrojo_modelo:
+        if (_retrato_fondo if fondo else _retrato) is None:
+            import onnxruntime as ort
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            so.intra_op_num_threads = HILOS_FONDO if fondo else max(1, (os.cpu_count() or 4) - 2)
+            so.inter_op_num_threads = 1
+            so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            s = ort.InferenceSession(ruta_modelo(), so, providers=["CPUExecutionProvider"])
+            if fondo:
+                _retrato_fondo = s
+            else:
+                _retrato = s
+        return _retrato_fondo if fondo else _retrato
 
 
-def liberar_modelo():
-    """El modelo ocupa casi 1 GB: se suelta al acabar de recortar."""
-    global _retrato
-    _retrato = None
+_retrato_fondo = None
+HILOS_FONDO = 3
+
+
+import threading  # noqa: E402
+
+_cerrojo_modelo = threading.Lock()
+_local = threading.local()
+_cerrojos_foto = {}
+_cerrojo_fotos = threading.Lock()
+
+
+_parada = threading.Event()
+_en_marcha = {}          # recortes del modelo en marcha: {RunOptions: hilo}
+_hilos_fondo = []
+
+
+def parar_todo(espera=8.0):
+    """Al cerrar el programa: corta el recorte que esté a medias (el modelo lo deja al momento)
+    y espera a que acaben los hilos de segundo plano, para salir limpio."""
+    _parada.set()
+    for ro in list(_en_marcha):
+        ro.terminate = True
+    import time
+    fin = time.time() + espera
+    for h in list(_hilos_fondo):
+        h.join(max(0.0, fin - time.time()))
+
+
+def _cerrojo_de(ruta):
+    """Un cerrojo por foto: el recorte en segundo plano y el de generar no hacen la misma dos veces."""
+    with _cerrojo_fotos:
+        return _cerrojos_foto.setdefault(ruta, threading.Lock())
+
+
+def liberar_modelo(fondo=False):
+    """El modelo ocupa casi 1 GB: se suelta al acabar de recortar (el de generar o, con
+    fondo=True, el de segundo plano)."""
+    global _retrato, _retrato_fondo
+    if fondo:
+        _retrato_fondo = None
+    else:
+        _retrato = None
 
 
 def alfa_retrato(rgb):
     """Alfa BiRefNet-portrait de un trozo (uint8 HxWx3) -> float HxW (bire.py de la sesión)."""
     import cv2
-    s = _sesion_retrato()
+    import onnxruntime as ort
+    if _parada.is_set():
+        raise RuntimeError("El programa se está cerrando")
+    s = _sesion_retrato(getattr(_local, "fondo", False))
     h, w = rgb.shape[:2]
     x = cv2.resize(rgb, (1024, 1024), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
     x = (x - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
     x = x.transpose(2, 0, 1)[None].astype(np.float32)
-    o = s.run(None, {s.get_inputs()[0].name: x})[0][0, 0]
+    ro = ort.RunOptions()
+    _en_marcha[ro] = threading.get_ident()      # para poder cortarlo (al cerrar o si ya no hace falta)
+    try:
+        o = s.run(None, {s.get_inputs()[0].name: x}, ro)[0][0, 0]
+    finally:
+        _en_marcha.pop(ro, None)
     o = 1 / (1 + np.exp(-o))
     return cv2.resize(o, (w, h), interpolation=cv2.INTER_CUBIC).clip(0, 1)
 
@@ -452,7 +521,7 @@ def en_cache(jugador):
         d["colocacion"], d["regla"] = medir_colocacion(Image.open(png).convert("RGBA")), REGLA
         with open(js, "w") as f:
             json.dump(d, f)
-    return png, d["colocacion"]
+    return con_pelotas(jugador, (png, d["colocacion"]))
 
 
 def rutas_cache(jugador):
@@ -465,6 +534,58 @@ def preparar(jugador, cache=True):
     Con el recorte del cliente (RECORTADAS) se hace como la sesión: su cuerpo y el pelo
     con el modelo de retrato; si no, el cuerpo también lo recorta el modelo.
     Devuelve (ruta del PNG, colocación)."""
+    if cache:
+        hecho = en_cache(jugador)
+        if hecho:
+            return hecho
+    with _cerrojo_de(os.path.abspath(jugador.ruta)):
+        return _preparar(jugador, cache)
+
+
+def recortes_en_segundo_plano(jugadores, sigue, avisar=None):
+    """Deja hechos los recortes de las cartas mientras el operario encuadra: al generar ya
+    están (cada uno tarda medio minuto). 'sigue()' False lo para (otro equipo, otro deporte).
+    avisar(hechos, total): para enseñar cómo va. Devuelve cuántos ha hecho."""
+    pendientes = [j for j in jugadores if not getattr(j, "carta", None) and en_cache(j) is None]
+    # vigía: si deja de hacer falta (otro equipo, otro deporte), corta al momento el recorte a medias
+    yo = threading.get_ident()
+    acabado = threading.Event()
+
+    def vigia():
+        while not acabado.wait(0.3):
+            if not sigue():
+                for ro, quien in list(_en_marcha.items()):
+                    if quien == yo:
+                        ro.terminate = True
+                return
+    threading.Thread(target=vigia, daemon=True, name="vigia_recortes").start()
+    _local.fondo = True                 # este hilo usa la sesión pequeña (pocos núcleos)
+    try:
+        return _recortes(pendientes, sigue, avisar)
+    finally:
+        acabado.set()
+        _local.fondo = False
+        if pendientes:
+            liberar_modelo(fondo=True)  # su GB de memoria, fuera en cuanto acaba o se para
+
+
+def _recortes(pendientes, sigue, avisar):
+    for i, j in enumerate(pendientes):
+        if not sigue() or _parada.is_set():
+            return i
+        try:
+            preparar(j)
+        except Exception:
+            if _parada.is_set() or not sigue():
+                return i
+            import traceback
+            traceback.print_exc()      # al generar se volverá a intentar (y se avisará si falla)
+        if avisar:
+            avisar(i + 1, len(pendientes))
+    return len(pendientes)
+
+
+def _preparar(jugador, cache):
     png, js = rutas_cache(jugador)
     origen = jugador.ruta_recorte or ""
     huella = _huella(jugador)
@@ -488,4 +609,106 @@ def preparar(jugador, cache=True):
     Image.fromarray(final).save(png)
     with open(js, "w") as f:
         json.dump({"huella": huella, "colocacion": med, "regla": REGLA}, f)
-    return png, med
+    return con_pelotas(jugador, (png, med))
+
+
+# --- la pelota (básquet) en el recorte ------------------------------------------------
+
+VERSION_PELOTA = 1
+
+
+def con_pelotas(jugador, hecho):
+    """El recorte de la carta con la pelota bien recortada: el modelo de retrato suele dejarse
+    la pelota (o un trozo). Se hace una vez por foto y pelota (se guarda junto al recorte) y
+    lo usa todo lo que lee el recorte: la carta, el controlador del encuadre y los preajustes.
+    hecho: (PNG del recorte, colocación). Devuelve lo mismo, con el PNG que lleva la pelota."""
+    if not hecho:
+        return hecho
+    from . import pelota
+    bolas = pelota.de_jugador(jugador)
+    if not bolas:
+        return hecho
+    import hashlib
+    png, med = hecho
+    clave = hashlib.md5(json.dumps([os.path.basename(png), round(os.path.getmtime(png), 2), VERSION_PELOTA,
+                                    [[round(float(v), 4) for v in b] for b in bolas]]).encode()).hexdigest()[:10]
+    destino = png[:-4] + f"_pelota_{clave}.png"
+    if not os.path.exists(destino):
+        rgba = np.array(Image.open(png).convert("RGBA"))
+        H, W = rgba.shape[:2]
+        J = np.asarray(abrir(jugador.ruta).convert("RGB"))
+        if J.shape[:2] != (H, W):
+            J = np.asarray(Image.fromarray(J).resize((W, H), Image.LANCZOS))
+        for cx, cy, r in bolas:
+            recorte_pelota(rgba, J, cx * W, cy * H, r * H)
+        import threading
+        tmp = f"{destino}.{os.getpid()}.{threading.get_ident()}.tmp.png"   # dos a la vez no se pisan
+        Image.fromarray(rgba).save(tmp)
+        os.replace(tmp, destino)
+    return destino, med
+
+
+def recorte_pelota(rgba, J, bx, by, br):
+    """Pone la pelota en el recorte 'rgba' (uint8 HxWx4, se cambia aquí) con el color de la
+    foto J: el círculo encontrado se ajusta al borde de verdad de la pelota (a la resolución
+    de la foto) y el contorno se separa del fondo con GrabCut, limitado al círculo (así nunca
+    se lleva la pared). Si GrabCut no lo ve claro, el círculo afinado con el borde suave."""
+    import cv2
+    from .pelota import _borde
+    H, W = rgba.shape[:2]
+    m = 1.35 * br
+    x0, y0 = max(0, int(bx - m)), max(0, int(by - m))
+    x1, y1 = min(W, int(bx + m) + 1), min(H, int(by + m) + 1)
+    if x1 - x0 < 8 or y1 - y0 < 8 or br < 3:
+        return
+    roi = np.ascontiguousarray(J[y0:y1, x0:x1])
+    a0 = rgba[y0:y1, x0:x1, 3].astype(np.float32) / 255
+    f = min(1.0, 360 / max(roi.shape[:2]))
+    peq = cv2.resize(roi, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else roi.copy()
+    h, w = peq.shape[:2]
+    cx, cy, r = (bx - x0) * f, (by - y0) * f, br * f
+    # el círculo, ajustado al borde de la pelota en esta foto
+    gris = cv2.cvtColor(peq, cv2.COLOR_RGB2GRAY)
+    bordes = cv2.Canny(cv2.GaussianBlur(gris, (3, 3), 0), 40, 120) > 0
+    mejor = (_borde(bordes, cx, cy, r), cx, cy, r)
+    for paso in (max(1.0, 0.04 * r), max(0.5, 0.015 * r)):
+        base = mejor
+        for dx in (-paso, 0, paso):
+            for dy in (-paso, 0, paso):
+                for dr in (-paso, 0, paso):
+                    b = _borde(bordes, base[1] + dx, base[2] + dy, base[3] + dr)
+                    if b > mejor[0]:
+                        mejor = (b, base[1] + dx, base[2] + dy, base[3] + dr)
+    if np.hypot(mejor[1] - cx, mejor[2] - cy) < 0.15 * r and abs(mejor[3] - r) < 0.12 * r:
+        _, cx, cy, r = mejor
+    yy, xx = np.mgrid[0:h, 0:w]
+    d = np.hypot(xx - cx, yy - cy)
+    # GrabCut: dentro del círculo pelota, fuera fondo; la persona (manos), delante seguro
+    mascara = np.full((h, w), cv2.GC_BGD, np.uint8)
+    mascara[d < 1.10 * r] = cv2.GC_PR_BGD
+    mascara[d < 1.0 * r] = cv2.GC_PR_FGD
+    mascara[d < 0.82 * r] = cv2.GC_FGD
+    a_peq = cv2.resize(a0, (w, h), interpolation=cv2.INTER_AREA)
+    mascara[a_peq > 0.8] = cv2.GC_FGD
+    disco = np.clip(r + 0.5 - d, 0, 1).astype(np.float32)     # el círculo con el borde suave
+    fg = disco
+    try:
+        bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+        cv2.grabCut(peq, mascara, None, bgd, fgd, 4, cv2.GC_INIT_WITH_MASK)
+        g = ((mascara == cv2.GC_FGD) | (mascara == cv2.GC_PR_FGD)).astype(np.float32)
+        g[d > 1.05 * r] = 0                 # nunca más allá del borde de la pelota
+        g[d < 0.9 * r] = 1                  # ni agujeros dentro (las franjas negras de la pelota)
+        if g[(d >= 0.9 * r) & (d <= r)].mean() > 0.6:      # GrabCut lo ha visto claro
+            fg = g
+    except cv2.error:
+        pass
+    alfa = cv2.resize(fg, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
+    # el borde pegado al de la foto (filtro guiado) y suave, como el del resto del recorte
+    alfa = np.clip(filtro_guiado(roi, alfa.astype(np.float32), max(2, int(2 / f)), 1e-3), 0, 1)
+    alfa = cv2.GaussianBlur(alfa, (0, 0), 0.7)
+    alfa[alfa < 0.03] = 0
+    nueva = np.maximum(a0, alfa)
+    sub = rgba[y0:y1, x0:x1]
+    poner = alfa > a0                       # donde manda la pelota, su color de la foto
+    sub[..., :3][poner] = roi[poner]
+    sub[..., 3] = np.clip(nueva * 255 + .5, 0, 255).astype(np.uint8)

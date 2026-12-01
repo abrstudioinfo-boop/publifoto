@@ -341,9 +341,36 @@ def colocacion(p, jugador, rec, med, clave=None, t=None):
     if bolas:
         t = t or _plantilla_px(p, clave)
         col = p.get("colocacion", carta_auto.COLOCACION)
-        med = carta_auto.ajustar_pelotas(med, bolas, col, t["encima"][..., 3] / 255, t["mascara"],
-                                         preajustes.pelota("cartas") or AIRE_PELOTA)
+        aire = preajustes.pelota("cartas") or AIRE_PELOTA
+        med = altura_pelota_carta(med, bolas[0], pts.alto_cabeza * H, col, aire * t["mascara"].shape[1])
+        med = carta_auto.ajustar_pelotas(med, bolas, col, t["encima"][..., 3] / 255, t["mascara"], aire)
     return rec, med
+
+
+def guia_pelota_carta(col, aire_px):
+    """Básquet: a qué altura de la carta va el centro de la pelota (px): la de la plantilla si la
+    tiene ('pelota' en la colocación) o, si no, la que deja una pelota normal (K_PELOTA cabezas
+    bajo el pelo, R_PELOTA de radio) con su borde justo encima de la línea dorada y su margen."""
+    from .encuadre import K_PELOTA, R_PELOTA
+    if col.get("pelota"):
+        return float(col["pelota"])
+    k = R_PELOTA / K_PELOTA
+    return (col["corte"] - aire_px + k * col["pelo"]) / (1 + k)
+
+
+def altura_pelota_carta(med, bola, hc, col, aire_px):
+    """Jugador solo con pelota: la escala para que, con el pelo en su línea, el centro de la
+    pelota caiga en la guía (igual en todas las cartas), compensando como mucho un
+    TOLERANCIA_PELOTA el tamaño de un jugador normal. bola: (cx, cy, r) en px del recorte;
+    hc: alto de cabeza en px del recorte. Después ajustar_pelotas la aleja si no cabe."""
+    from .encuadre import K_PELOTA, TOLERANCIA_PELOTA
+    guia = guia_pelota_carta(col, aire_px)
+    dist = bola[1] - med["top"]
+    if dist < 0.8 * hc or guia <= col["pelo"]:
+        return med
+    base = (guia - col["pelo"]) / (K_PELOTA * hc)
+    s = min(base * (1 + TOLERANCIA_PELOTA), max(base * (1 - TOLERANCIA_PELOTA), (guia - col["pelo"]) / dist))
+    return dict(med, s=float(s))
 
 
 def aire_pelota(p, jugador, ajuste, clave=None):
@@ -392,12 +419,12 @@ def colocacion_pareja(p, jugador, rec, clave=None, t=None):
     from .grupo import aire
     bolas = tuple(tuple(b) for b in (getattr(pts, "pelotas", None) or []))
     clave_c = ("pareja", jugador.ruta, rec.size, giro, _variante(p, clave)[0], aire("cartas"), bolas,
-               preajustes.pelota("cartas"))
+               preajustes.pelota("cartas", grupo=True))
     with _cerrojo:
         if clave_c not in _girados:
             _girados[clave_c] = carta_auto.medir_pareja(np.asarray(rec.getchannel("A")), pts, col,
                                                         t["encima"][..., 3] / 255, t["mascara"],
-                                                        preajustes.pelota("cartas"))
+                                                        preajustes.pelota("cartas", grupo=True))
         return _girados[clave_c]
 
 

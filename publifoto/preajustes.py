@@ -41,7 +41,7 @@ def leer():
 
 
 def _escribir(d):
-    os.makedirs(carpeta_datos(), exist_ok=True)
+    os.makedirs(os.path.dirname(ruta()), exist_ok=True)
     with open(ruta(), "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=1)
     _cache.clear()
@@ -57,9 +57,15 @@ def grupo(producto):
     return leer().get("grupo", {}).get(producto) or {}
 
 
-def pelota(producto):
-    """Básquet: el margen de la pelota hasta el borde en ese producto (preajuste), o None."""
-    return leer().get("pelota", {}).get(producto)
+def pelota(producto, grupo=False):
+    """Básquet: el margen de la pelota hasta el borde en ese producto (preajuste), o None. Va
+    aparte para los jugadores solos y para las fotos de dos o más (grupo=True): guardar el de
+    una pareja no mueve a los solos, ni al revés."""
+    return leer().get(TIPO_PELOTA[bool(grupo)], {}).get(producto)
+
+
+# dónde se guarda el margen de la pelota de los solos (False) y el de los grupos (True)
+TIPO_PELOTA = {False: "pelota", True: "pelota_grupo"}
 
 
 def guardar(tipo, producto, datos):

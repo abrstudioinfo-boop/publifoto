@@ -471,9 +471,12 @@ def equipo_libre(archivo):
     import unicodedata
     base = os.path.splitext(os.path.basename(archivo))[0].strip()
     base = re.sub(r"[\s_-]*(PLANTILLA)?[\s_-]*20\d\d$", "", base, flags=re.I).strip(" _-") or base
-    # «BONA.tif», «BONA TALL.tif», «CARTA 2.tif»...: el nombre no dice el club; lo dice la carpeta
-    # («CANTAIRES/Masculí/BONA.tif» -> «CANTAIRES MASCULÍ»)
-    if re.fullmatch(r"(bona|carta|cartes|cartas|plantilla|carta jugador)([\s_-]*(tall|tallada|\d+))*", base, re.I):
+    # las palabras que no son del club («CB AMPOSTA CARTA BONA TALL.tif» -> «CB AMPOSTA»)
+    generico = r"bona|carta|cartas|cartes|plantilla|jugador|tall|tallada|impresion|impressio|final|\d+"
+    limpio = " ".join(w for w in re.split(r"[\s_-]+", base) if w and not re.fullmatch(generico, w, re.I))
+    # «BONA.tif», «BONA TALL.tif», «CARTA 2.tif», «CB BONA.tif»...: el nombre no dice el club; lo dice
+    # la carpeta («CANTAIRES/Masculí/BONA.tif» -> «CANTAIRES MASCULÍ»)
+    if re.fullmatch(r"(c\.?\s?b\.?)?", limpio, re.I):
         partes = os.path.normpath(os.path.abspath(archivo)).split(os.sep)[:-1]
         genero = {"masculi", "masculino", "femeni", "femenino", "mixt", "mixto"}
         plano = lambda t: unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
@@ -481,13 +484,16 @@ def equipo_libre(archivo):
             base = f"{partes[-2]} {partes[-1]}"
         elif partes:
             base = partes[-1]
+    else:
+        base = limpio
     plano = unicodedata.normalize("NFKD", base).encode("ascii", "ignore").decode().lower()
     clave = re.sub(r"[^a-z0-9]+", "_", plano).strip("_")
     if not clave:
         raise ValueError(f"«{os.path.basename(archivo)}»: el nombre del archivo tiene que decir de qué equipo es.")
     nombre = re.sub(r"[_]+", " ", base).strip().upper()
     # para reconocer el escudo del club: sin las palabras que llevan todos los clubs
-    comunes = {"club", "basquet", "basket", "basketball", "bàsquet", "esportiu", "deportivo", "plantilla"}
+    comunes = {"club", "basquet", "basket", "basketball", "bàsquet", "esportiu", "deportivo", "plantilla",
+               "masculi", "femeni", "masculino", "femenino", "mixt", "mixto"}
     buscar = [w for w in re.split(r"[^a-z0-9]+", plano) if len(w) >= 3 and w not in comunes] or [clave]
     return clave, nombre, nombre, buscar
 
@@ -511,6 +517,21 @@ def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=Non
         raise ValueError("Falta la plantilla de las cartas.")
     # cada archivo con su equipo: (clave: None = la principal, nombre, club, buscar)
     eqs = {}
+    sobran = []
+    if libre:
+        # básquet: en la carpeta de cada club vienen «BONA 2.tif» (el diseño, que no se puede usar) y
+        # «BONA TALLADA.tif» (la buena). De dos del mismo club se usa la tallada y la otra se deja.
+        por_club = {}
+        for r in rutas:
+            por_club.setdefault(equipo_libre(r)[0], []).append(r)
+        rutas = []
+        for k, rs in por_club.items():
+            talladas = [r for r in rs if "tall" in os.path.basename(r).lower()]
+            if len(rs) > 1 and len(talladas) == 1:
+                rutas.append(talladas[0])
+                sobran += [(r, talladas[0]) for r in rs if r != talladas[0]]
+            else:
+                rutas += rs
     for r in rutas:
         if libre:
             k, nombre, club, buscar = equipo_libre(r)
@@ -518,7 +539,8 @@ def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=Non
             a = equipo_de_archivo(r)
             if a is None:
                 raise ValueError(f"No sé de qué equipo es «{os.path.basename(r)}». El archivo se tiene que "
-                                 f"llamar como el equipo: {nombres_validos()} (o …PLANTILLA2026.tif).")
+                                 f"llamar como el equipo: {nombres_validos()} (o …PLANTILLA2026.tif). Si es "
+                                 "de básquet, pon «CB» en el nombre (CB AMPOSTA.tif) o pasa antes a Básquet.")
             k, (_, nombre, club, buscar) = a, EQUIPOS[a]
         if k in eqs:
             raise ValueError(f"Hay dos archivos del mismo equipo: «{os.path.basename(eqs[k][0])}» y "
@@ -533,7 +555,8 @@ def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=Non
         info = {a: EQUIPOS[a] for a in eqs}
     mascara0 = np.asarray(Image.open(os.path.join(carpeta, p["mascara"]))) if p else None
     claves = [v[0] for v in info.values()]
-    hechas, avisos = [], []
+    hechas, avisos = [], [f"«{os.path.basename(r)}» no se usa: de ese club se usa «{os.path.basename(t)}»"
+                          for r, t in sobran]
     # la principal primero: su hueco es el de todas
     for a in sorted(eqs, key=lambda a: info[a][0] is not None):
         clave, nombre, club, buscar = info[a]
