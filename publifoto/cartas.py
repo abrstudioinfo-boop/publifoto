@@ -338,23 +338,103 @@ def colocacion(p, jugador, rec, med, clave=None, t=None):
         rec = carta_auto.pelotas_en_alfa(rec, bolas)
     if getattr(jugador.puntos, "grupo", None):
         return rec, colocacion_pareja(p, jugador, rec, clave, t)
+    col = p.get("colocacion", carta_auto.COLOCACION)
     if bolas:
         t = t or _plantilla_px(p, clave)
-        col = p.get("colocacion", carta_auto.COLOCACION)
-        aire = preajustes.pelota("cartas") or AIRE_PELOTA
-        med = altura_pelota_carta(med, bolas[0], pts.alto_cabeza * H, col, aire * t["mascara"].shape[1])
-        med = carta_auto.ajustar_pelotas(med, bolas, col, t["encima"][..., 3] / 255, t["mascara"], aire)
+        Wc = t["mascara"].shape[1]
+        aire = preajustes.pelota("cartas") or (AIRE_PELOTA_CARTA if col.get("pelota_al_corte") else AIRE_PELOTA)
+        corte = MARGEN_CORTE_PELOTA * Wc
+        if col.get("pelota_al_corte"):
+            # básquet (el usuario, 01-12-2026, cartas de Premini): con el tamaño de un niño de
+            # referencia salían pequeños, cortados por las piernas y con mucho hueco entre la pelota
+            # y la línea dorada. Cada uno se agranda (o achica) hasta que la pelota queda justo
+            # encima de la línea dorada, con el pelo en su línea; como mucho un 25 % más que el
+            # tamaño de siempre (pelo arriba, cintura en la línea dorada)
+            abajo = max(by + br for bx, by, br in bolas)
+            if abajo - med["top"] > 0:
+                s = (col["corte"] - corte - col["pelo"]) / (abajo - med["top"])
+                med = dict(med, s=float(min(s, med["s"] * 1.25)), como="pelota")
+        else:
+            med = altura_pelota_carta(med, bolas[0], pts.alto_cabeza * H, col, aire * Wc)
+        if col.get("pelota_al_corte"):
+            med = _tamano_equipo(med, pts.alto_cabeza * H)
+            med = _centrar_figura(rec, med, col, bolas)
+        med = carta_auto.ajustar_pelotas(med, bolas, col, t["encima"][..., 3] / 255, t["mascara"], aire,
+                                         aire_corte=corte if col.get("pelota_al_corte") else None,
+                                         # básquet: centrados (el usuario: «centra más a los
+                                         # jugadores»); si la pelota no cabe, se aleja
+                                         desplazar=DESPLAZAR_CARTA if col.get("pelota_al_corte") else None)
+    elif col.get("pelota_al_corte"):
+        med = _tamano_equipo(med, pts.alto_cabeza * H)
+        med = _centrar_figura(rec, med, col, [])
     return rec, med
+
+
+# básquet: la cabeza en las cartas (px) de la mediana del equipo, que pone motor al recortar; cada
+# jugador, como mucho un TOLERANCIA_CABEZA más grande o más pequeño. None: sin límite
+CABEZA_EQUIPO = None
+TOLERANCIA_CABEZA = 0.06
+
+
+def _tamano_equipo(med, hc_px):
+    """Que ningún jugador salga mucho más grande o más pequeño que los demás de su equipo (con la
+    pelota alta, la regla de la pelota junto a la línea dorada lo agrandaba de más). Si queda más
+    pequeño, la pelota queda algo más arriba de la línea; si más grande no cabe, ajustar_pelotas."""
+    if not CABEZA_EQUIPO or not hc_px:
+        return med
+    s = med["s"]
+    lo = CABEZA_EQUIPO * (1 - TOLERANCIA_CABEZA) / hc_px
+    hi = CABEZA_EQUIPO * (1 + TOLERANCIA_CABEZA) / hc_px
+    return dict(med, s=float(min(hi, max(lo, s))))
+
+
+def _centrar_figura(rec, med, col, bolas):
+    """Básquet (el usuario: «que se vean centradas las jugadoras y jugadores»): centrado lo que
+    se ve del jugador en la carta (del pelo a la línea dorada) junto con su pelota, y no solo la
+    cabeza y el tronco: con la pelota a un lado el conjunto quedaba descompensado. Los bordes, con
+    los percentiles 5 y 95 de cada fila (un mechón o una mano sueltos no mandan)."""
+    a = np.asarray(rec.getchannel("A"))
+    s = med["s"]
+    y0 = int(max(0, med["top"]))
+    y1 = int(min(a.shape[0], med["top"] + (col["corte"] - col["pelo"]) / s))
+    paso = max(1, (y1 - y0) // 120)
+    izq, der = [], []
+    for y in range(y0, y1, paso):
+        xs = np.nonzero(a[y] > 128)[0]
+        if len(xs):
+            izq.append(xs[0])
+            der.append(xs[-1])
+    if len(izq) < 5:
+        return med
+    x0, x1 = float(np.percentile(izq, 5)), float(np.percentile(der, 95))
+    for bx, by, br in bolas:
+        x0, x1 = min(x0, bx - br), max(x1, bx + br)
+    # a medio camino entre el centro del cuerpo (cabeza y tronco) y el del conjunto con la pelota:
+    # con el conjunto entero, una pelota muy a un lado desplazaba demasiado al jugador (el usuario,
+    # Preinfantil Femení _U1A4528: «esto se desplaza demasiado»)
+    mid = (med["mid"] + (x0 + x1) / 2) / 2
+    # al centro de la foto de la carta ('centro' de la colocación es el de fútbol, 40 px a la derecha)
+    centro = (col["caja"][0] + col["caja"][2]) / 2
+    return dict(med, mid=mid + (col["centro"] - centro) / s)
+
+
+# básquet: lo que queda entre lo más bajo de la pelota y la línea dorada (fracción del ancho)
+MARGEN_CORTE_PELOTA = 0.025    # (0,012 se quedaba corto: «un poco más de espacio»)
+# y hasta los lados de la ventana: con el 6 % de los 15x20 había que mover al niño de lado
+AIRE_PELOTA_CARTA = 0.02
+# y de lado, como mucho esto (fracción del ancho): con el 12 % salían descentrados (el usuario,
+# «centra más a los jugadores»); sin nada, para que cupiera la pelota salían muy pequeños
+DESPLAZAR_CARTA = 0.04
 
 
 def guia_pelota_carta(col, aire_px):
     """Básquet: a qué altura de la carta va el centro de la pelota (px): la de la plantilla si la
     tiene ('pelota' en la colocación) o, si no, la que deja una pelota normal (K_PELOTA cabezas
     bajo el pelo, R_PELOTA de radio) con su borde justo encima de la línea dorada y su margen."""
-    from .encuadre import K_PELOTA, R_PELOTA
+    from .encuadre import R_PELOTA, k_pelota
     if col.get("pelota"):
         return float(col["pelota"])
-    k = R_PELOTA / K_PELOTA
+    k = R_PELOTA / k_pelota()
     return (col["corte"] - aire_px + k * col["pelo"]) / (1 + k)
 
 
@@ -363,12 +443,14 @@ def altura_pelota_carta(med, bola, hc, col, aire_px):
     pelota caiga en la guía (igual en todas las cartas), compensando como mucho un
     TOLERANCIA_PELOTA el tamaño de un jugador normal. bola: (cx, cy, r) en px del recorte;
     hc: alto de cabeza en px del recorte. Después ajustar_pelotas la aleja si no cabe."""
-    from .encuadre import K_PELOTA, TOLERANCIA_PELOTA
+    from .encuadre import COMPENSAR_PELOTA, TOLERANCIA_PELOTA, k_pelota
+    if not COMPENSAR_PELOTA:
+        return med          # todos del mismo tamaño (el usuario); ajustar_pelotas la mete entera
     guia = guia_pelota_carta(col, aire_px)
     dist = bola[1] - med["top"]
     if dist < 0.8 * hc or guia <= col["pelo"]:
         return med
-    base = (guia - col["pelo"]) / (K_PELOTA * hc)
+    base = (guia - col["pelo"]) / (k_pelota() * hc)
     s = min(base * (1 + TOLERANCIA_PELOTA), max(base * (1 - TOLERANCIA_PELOTA), (guia - col["pelo"]) / dist))
     return dict(med, s=float(s))
 

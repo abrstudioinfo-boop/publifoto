@@ -10,6 +10,9 @@ RAIZ = os.path.abspath(os.path.join(SPECPATH, ".."))
 PAQ = os.path.join(RAIZ, "publifoto")
 
 datas = [(os.path.join(PAQ, "plantillas"), "publifoto/plantillas"),
+         # básquet: sus cartas y el encuadre de los productos que usan la plantilla de fútbol
+         (os.path.join(PAQ, "plantillas_basquet"), "publifoto/plantillas_basquet"),
+         # (en recursos van también los escudos de fútbol y de básquet: recursos/logos)
          (os.path.join(PAQ, "recursos"), "publifoto/recursos")]
 # modelos de MediaPipe (incluido el de cuerpo "heavy", bajado al preparar)
 datas += collect_data_files("mediapipe", includes=["**/*.tflite", "**/*.binarypb", "**/*.pbtxt", "**/*.txt"])

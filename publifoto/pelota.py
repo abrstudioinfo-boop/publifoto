@@ -19,7 +19,7 @@ import os
 import numpy as np
 
 LADO = 1024
-VERSION = 7
+VERSION = 8      # 8: la pelota hasta 4,5 cabezas bajo el cuello (cadetes)
 BORDE_MIN = 0.62      # parte del círculo con borde para tomarla como pelota
 BORDE_SEGURA = 0.72   # y para no tener que mirarla (si además está en las manos)
 
@@ -153,7 +153,8 @@ def detectar_imagen(rgb, alto_cabeza=None, sil=None, cabezas=None, ropa=None, cu
         cx, cy, r = float(cx), float(cy), float(r)
         if any(c[0] * W <= cx <= c[2] * W and c[1] * H <= cy <= c[3] * H for c in (cabezas or [])):
             continue                                   # en la cabeza no puede estar
-        if cuello is not None and cy > cuello * H + 3.5 * hc:
+        # (4,5 y no 3,5: en los cadetes, más altos, la pelota a la cadera queda más abajo)
+        if cuello is not None and cy > cuello * H + 4.5 * hc:
             continue                                   # a la altura de las piernas o los pies, no
         if caja and not (caja[0] - 0.3 * r <= cx <= caja[2] + 0.3 * r and caja[1] <= cy <= caja[3] + 0.3 * r):
             continue

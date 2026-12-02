@@ -41,6 +41,9 @@ class Puntos:
     gris: float           # proporción de ropa gris (entrenadores)
     grupo: dict = None    # fotos de dos: los dos juntos (grupo.py); None = un jugador
     pelotas: list = None  # básquet: [[cx, cy, r], ...] (pelota.py); None = sin pelota
+    # básquet: la silueta por filas, ((y, x_izq, x_der), ...) en fracciones de la foto (ya girada),
+    # para que el escudo no quede encima del niño (productos.puntos_y_giro la pone; no se guarda)
+    perfil: tuple = None
 
     @property
     def alto_cabeza(self):

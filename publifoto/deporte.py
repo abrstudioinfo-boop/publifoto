@@ -4,9 +4,10 @@ Cada deporte tiene sus propias plantillas, sus preajustes de encuadre y sus ejem
 nunca se mezclan:
 - Fútbol: las plantillas vienen dentro del programa (y las actualizadas, en la carpeta de
   datos del usuario, como siempre).
-- Básquet: no hay plantillas de fábrica; se suben desde el programa (botón «Plantillas»)
-  y se guardan en la carpeta de datos del usuario, en «basquet». Un producto sin su
-  plantilla de básquet no se puede generar: nunca se usa la de fútbol en su lugar.
+- Básquet: todas vienen dentro del programa: sus cartas (plantillas_basquet/cartas) y, para
+  lo demás, las de fútbol con el escudo del club y el encuadre de básquet
+  (plantillas_basquet/encuadres.json). Las que se suben (cartas de otros clubs) se guardan en
+  la carpeta de datos del usuario, en «basquet», sin tocar las de fútbol.
 - En básquet el jugador lleva la pelota y tiene que verse entera (pelota.py).
 """
 import os

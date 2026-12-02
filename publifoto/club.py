@@ -67,8 +67,53 @@ def _nombres():
         return {}
 
 
+LOGOS_PROGRAMA = os.path.join(os.path.dirname(__file__), "recursos", "logos")
+
+
+def poner_logos_del_programa():
+    """Los escudos que vienen con el programa (recursos/logos/<deporte>) pasan a la lista del
+    deporte actual: así, recién instalado, ya están los de fútbol y los de básquet. Cada uno se
+    pone una sola vez (sembrados.json): si el usuario borra uno, no vuelve a salir."""
+    import shutil
+    from . import deporte
+    origen = os.path.join(LOGOS_PROGRAMA, deporte.actual())
+    if not os.path.isdir(origen):
+        return
+    c = carpeta_logos()
+    marca = os.path.join(c, "sembrados.json")
+    try:
+        with open(marca, encoding="utf-8") as f:
+            hechos = set(json.load(f))
+    except (OSError, ValueError):
+        hechos = set()
+    nuevos = [f for f in os.listdir(origen) if f.lower().endswith(".png") and f not in hechos]
+    if not nuevos:
+        return
+    os.makedirs(c, exist_ok=True)
+    for f in nuevos:
+        if not os.path.exists(os.path.join(c, f)):
+            shutil.copy2(os.path.join(origen, f), os.path.join(c, f))
+    # los nombres del club de cada escudo (los textos guardados), sin pisar los del usuario
+    try:
+        with open(os.path.join(origen, "nombres.json"), encoding="utf-8") as f:
+            del_programa = json.load(f)
+        suyos = _nombres()
+        for k, v in del_programa.items():
+            suyos.setdefault(k, v)
+        with open(os.path.join(c, "nombres.json"), "w", encoding="utf-8") as f:
+            json.dump(suyos, f, ensure_ascii=False, indent=1)
+    except (OSError, ValueError):
+        pass
+    with open(marca, "w", encoding="utf-8") as f:
+        json.dump(sorted(hechos | set(nuevos)), f, ensure_ascii=False)
+
+
 def lista_logos():
     """[(nombre del club, ruta del logo)] por orden alfabético."""
+    try:
+        poner_logos_del_programa()
+    except OSError:
+        pass
     c = carpeta_logos()
     if not os.path.isdir(c):
         return []

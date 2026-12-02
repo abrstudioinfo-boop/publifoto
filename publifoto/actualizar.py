@@ -46,21 +46,20 @@ def propia(id_):
 
 def info(id_):
     """Texto con la plantilla que se está usando."""
-    if id_ == "imanes_rect" and not propia(id_):
-        return "La dibuja el programa con el color de cada equipo (se elige en «Club»)"
     from . import deporte
     marca = os.path.join(productos.carpeta_plantillas_usuario(), id_, "actualizada.json")
     if not deporte.es_futbol():
         if not productos.disponible(id_):
             return "Falta subirla: sin ella este producto no se puede hacer en básquet"
-        if id_ in productos.SIN_DIBUJO and not os.path.exists(marca) and not propia(id_):
-            return ("La dibuja el programa con el color de cada equipo" if id_ == "imanes_rect"
-                    else "La misma que en fútbol (no lleva nada dibujado)")
-        if os.path.exists(marca):
+        if os.path.exists(marca) and propia(id_):
             with open(marca, encoding="utf-8") as f:
                 d = json.load(f)
             return f"Subida el {d['fecha']} con «{d['archivo']}»"
-        return "Subida"
+        if propia(id_):
+            return "La del programa, con el encuadre cambiado"
+        if id_ in productos.PROPIAS_BASQUET:
+            return "La de básquet que viene con el programa"
+        return "Viene con el programa: la de fútbol con el escudo del club y el encuadre de básquet"
     if not propia(id_) and os.path.exists(marca):
         return (ORIGINAL + " (la actualizada era de una versión anterior del programa: "
                 "vuelve a actualizarla si la necesitas)")
@@ -82,8 +81,10 @@ def guardar_encuadre(id_, enc):
     if not deporte.es_futbol() and not productos.disponible(id_):
         raise ValueError("Primero sube la plantilla de básquet de este producto.")
     if not propia(id_):
+        # se copia la que se usa ahora (en básquet: la suya del programa o la de fútbol)
+        origen = productos.carpeta_plantilla(id_)
         shutil.rmtree(carpeta, ignore_errors=True)
-        shutil.copytree(os.path.join(productos.PLANTILLAS, id_), carpeta)
+        shutil.copytree(origen, carpeta)
     ruta = os.path.join(carpeta, "plantilla.json")
     with open(ruta, encoding="utf-8") as f:
         p = json.load(f)
@@ -239,7 +240,7 @@ def _actualizar(id_, origen, progreso=print, archivo=None):
     p["encuadre"] = vieja["encuadre"]
     from . import deporte
     medido = None
-    if not deporte.es_futbol() and id_ in ("15x20", "pared") and not productos.disponible(id_):
+    if not deporte.es_futbol() and id_ in ("15x20", "pared") and not propia(id_):
         # básquet, la primera vez: como el jugador de ejemplo de la propia plantilla (con su pelota)
         medido = encuadre_del_ejemplo(origenes[0])
         if medido:
@@ -401,8 +402,8 @@ def reconocer(archivo):
         if mejor:
             return mejor[0], f"TIFF de {W} x {H} px: {ACTUALIZABLES[mejor[0]][0].lower()}"
         if abs(W / H - 1772 / 1181) < 0.02:
-            return "imanes_rect", ("no hace falta subirla: los imanes rectangulares los dibuja el programa (el color "
-                                   "de la franja se elige en «Club»)")
+            return "imanes_rect", ("es la plantilla de las felicitaciones de los colegios: de momento no se usa "
+                                   "(los imanes de básquet son los redondos de fútbol)")
         if W > H:
             return None, "foto de equipo: el programa todavía no hace este producto"
         return None, f"TIFF de {W} x {H} px, que no es la medida de ningún producto"
@@ -413,11 +414,19 @@ def actualizar_varios(archivos, progreso=print):
     """Sube varias plantillas a la vez: cada archivo a su producto (reconocer). Cada una se
     prueba y se pone en uso por separado: si una falla, las otras siguen y la que falla deja
     la que había. Devuelve [(archivos, producto o None, bien, texto)]."""
+    from . import deporte
     por_producto, salida = {}, []
     for a in archivos:
         id_, por_que = reconocer(a)
         if id_ in ("imanes_rect", "llaveros"):
             salida.append(([a], id_, True, por_que))      # no es un fallo: no se necesita
+        elif not deporte.es_futbol() and id_ not in (None, "cartas"):
+            # básquet: al elegir toda la carpeta de un club se suben solo las cartas; el 15x20, el
+            # calendario de pared, el sobremesa y los imanes ya vienen con el programa (la de
+            # fútbol con el escudo del club y el encuadre de básquet aprobado: pelota entera,
+            # centrados, escudo arriba). Para cambiar una a propósito, su botón «Subir…».
+            salida.append(([a], id_, True, f"{ACTUALIZABLES[id_][0].lower()}: no hace falta subirla, ya viene "
+                                           "con el programa (si quieres cambiarla, usa su botón «Subir…»)"))
         elif id_ is None:
             salida.append(([a], None, False, por_que))
         else:

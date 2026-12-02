@@ -56,12 +56,35 @@ NOMBRES = {"15x20": "15 X 20 CON LOGO", "cartas": "CARTAS", "imanes": "IMANES RE
            "pared": "CALENDARIOS PARED", "sobremesa": "CALENDARIOS SOBREMESA"}
 
 
-# plantillas sin nada del deporte dibujado: sirven igual en básquet
-SIN_DIBUJO = ("llaveros", "imanes_rect")   # los imanes rectangulares los dibuja el programa
+# Básquet: todas las plantillas vienen con el programa, para no tener que subir nada.
+# - Las cartas son las suyas (plantillas_basquet/cartas: las «BONA TALLADA» de cada club).
+# - Las demás son las mismas que las de fútbol: el 15x20 y el calendario de pared llevan solo el
+#   escudo (que el programa pone del club), el sobremesa el escudo de fondo, los imanes y los
+#   llaveros nada del deporte. Lo que cambia es el encuadre (plantillas_basquet/encuadres.json,
+#   medido en los jugadores de ejemplo de las plantillas de básquet) y la pelota (pelota.py).
+PLANTILLAS_BASQUET = os.path.join(os.path.dirname(__file__), "plantillas_basquet")
+PROPIAS_BASQUET = ("cartas",)
+
+# productos que de momento no salen en ningún deporte: los «imanes rectangulares» son en
+# realidad las felicitaciones de los colegios (se añadirán más adelante como producto propio)
+OCULTOS = ("imanes_rect",)
+
+# compatibilidad: plantillas sin nada del deporte dibujado
+SIN_DIBUJO = ("llaveros", "imanes", "sobremesa", "15x20", "pared")
 
 
 def ids_productos():
-    return sorted(d for d in os.listdir(PLANTILLAS) if os.path.exists(os.path.join(PLANTILLAS, d, "plantilla.json")))
+    return sorted(d for d in os.listdir(PLANTILLAS)
+                  if d not in OCULTOS and os.path.exists(os.path.join(PLANTILLAS, d, "plantilla.json")))
+
+
+def encuadre_basquet(id_):
+    """El encuadre de básquet de un producto que usa la plantilla de fútbol, o None."""
+    try:
+        with open(os.path.join(PLANTILLAS_BASQUET, "encuadres.json"), encoding="utf-8") as f:
+            return json.load(f).get(id_)
+    except (OSError, ValueError):
+        return None
 
 
 def disponible(id_):
@@ -128,13 +151,16 @@ def carpeta_plantilla(id_):
     fabrica = os.path.join(PLANTILLAS, id_)
     propia = os.path.join(carpeta_plantillas_usuario(), id_)
     if not deporte.es_futbol():
-        # básquet: solo la subida por el usuario; nunca la de fútbol en su lugar (salvo las
-        # que no llevan nada de fútbol dibujado, como los llaveros: fondo gris y huecos)
+        # básquet: la subida por el usuario si la hay; si no, la de básquet del programa (las
+        # cartas) o la de fútbol, que es la misma (con el encuadre de básquet: cargar_plantilla)
         if os.path.exists(os.path.join(propia, "plantilla.json")):
             return propia
-        if id_ in SIN_DIBUJO:
-            return fabrica
-        raise PlantillaQueFalta(id_)
+        suya = os.path.join(PLANTILLAS_BASQUET, id_)
+        if os.path.exists(os.path.join(suya, "plantilla.json")):
+            return suya
+        if id_ in PROPIAS_BASQUET:
+            raise PlantillaQueFalta(id_)
+        return fabrica
     if not os.path.exists(os.path.join(propia, "plantilla.json")):
         return fabrica
     if not propia_anterior(id_):
@@ -154,6 +180,17 @@ def cargar_plantilla(id_):
         p = json.load(f)
     p["_carpeta"] = carpeta
     _limpiar_huecos(p)
+    from . import deporte as _dep
+    if not _dep.es_futbol() and os.path.normcase(carpeta) == os.path.normcase(os.path.join(PLANTILLAS, id_)):
+        # básquet con la plantilla de fútbol: el encuadre de los jugadores de básquet
+        enc = encuadre_basquet(id_)
+        if enc:
+            p["encuadre"] = dict(enc)
+        # y el escudo donde va en básquet (15x20: arriba; el usuario, 01-12-2026)
+        sitio = encuadre_basquet(id_ + "_escudo")
+        if sitio and isinstance(p.get("encima"), list):
+            p["encima"] = [dict(c, **{k: v for k, v in sitio.items() if k in ("x", "y")})
+                           if isinstance(c, dict) and c.get("escudo") else c for c in p["encima"]]
     if id_ == "cartas":
         # para imprimir, todas las cartas en un TIFF por capas (una por carta) y un PDF con
         # una carta en cada página, como el calendario de pared (también en las cartas
@@ -248,8 +285,10 @@ def lista_plantillas():
 def textos_marca(marca):
     """Valores de {CLUB} y {TEMPORADA} en los textos de las plantillas."""
     from .club import temporada_actual
+    from . import deporte
     marca = marca or {}
-    return {"CLUB": marca.get("club") or "C.F. AMPOSTA",
+    # sin nombre escrito: en fútbol el de la plantilla; en básquet nunca el de un club de fútbol
+    return {"CLUB": marca.get("club") or ("C.F. AMPOSTA" if deporte.es_futbol() else ""),
             "TEMPORADA": marca.get("temporada") or temporada_actual()}
 
 
@@ -279,12 +318,42 @@ def puntos_y_giro(jugador, plantilla=None):
     """Puntos del jugador ya enderezado con su giro (o los originales si no se gira), con
     sus pelotas (básquet) en la foto girada."""
     p, giro = _puntos_y_giro(jugador, plantilla)
-    from . import pelota
+    from dataclasses import replace
+    from . import deporte, pelota
     bolas = pelota.de_jugador(jugador)
     if bolas or getattr(p, "pelotas", None):
-        from dataclasses import replace
         p = replace(p, pelotas=pelota.girar(bolas, giro, p.ancho, p.alto) or None)
+    if deporte.actual() == "basquet" and not getattr(p, "grupo", None):
+        perfil = _perfil(jugador.ruta, giro)
+        if perfil:
+            p = replace(p, perfil=perfil)
     return p, giro
+
+
+_perfiles = {}
+
+
+def _perfil(ruta, giro, filas=96):
+    """La silueta de la foto (ya girada) por filas: ((y, x_izq, x_der), ...) en fracciones, para
+    apartar al niño del escudo (encuadre). Se guarda en memoria: se pide en cada repintado."""
+    clave = (ruta, round(giro or 0.0, 2))
+    if clave not in _perfiles:
+        try:
+            from .analisis import silueta
+            m = silueta(ruta, giro)
+        except Exception:
+            return None
+        h, w = m.shape
+        out = []
+        for i in range(filas):
+            y0, y1 = i * h // filas, max(i * h // filas + 1, (i + 1) * h // filas)
+            xs = np.nonzero(m[y0:y1].any(axis=0))[0]
+            if len(xs):
+                out.append(((y0 + y1) / 2 / h, xs[0] / w, (xs[-1] + 1) / w))
+        if len(_perfiles) > 400:
+            _perfiles.clear()
+        _perfiles[clave] = tuple(out)
+    return _perfiles[clave]
 
 
 def _puntos_y_giro(jugador, plantilla=None):
@@ -359,7 +428,9 @@ def cmyk_de_capa(im):
 
 def _encima(plantilla, marca=None):
     """Capas que van encima de las fotos (logo, textos). Se leen una vez por plantilla."""
-    clave = (plantilla["_carpeta"], (marca or {}).get("escudo"))
+    # (con el sitio de cada capa: en básquet el escudo del 15x20 va arriba, con la misma plantilla)
+    clave = (plantilla["_carpeta"], (marca or {}).get("escudo"),
+             tuple((c.get("x"), c.get("y")) for c in plantilla.get("encima", []) if isinstance(c, dict)))
     if clave not in _encimas:
         _encimas[clave] = _leer_encima(plantilla, marca)
     return list(_encimas[clave])

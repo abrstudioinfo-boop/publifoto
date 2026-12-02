@@ -9,6 +9,7 @@ Un encuadre se define con tres números, medidos sobre los trabajos ya aprobados
 """
 from dataclasses import dataclass, asdict
 
+import numpy as np
 from PIL import Image, ImageOps
 
 
@@ -26,9 +27,10 @@ class Encuadre:
     def altura_pelota(self):
         """La guía de la pelota (fracción del alto del hueco): la puesta a mano o, si no, a K_PELOTA
         cabezas del pelo. Nunca tan abajo que la pelota no quepa entera con su margen."""
-        g = self.pelota if self.pelota is not None else self.margen + K_PELOTA / self.alto_rel
+        k = k_pelota()
+        g = self.pelota if self.pelota is not None else self.margen + k / self.alto_rel
         # con la pelota en g, su radio en el hueco es R*(g - margen)/K: el borde + el aire, dentro
-        limite = (1 - AIRE_PELOTA + R_PELOTA * self.margen / K_PELOTA) / (1 + R_PELOTA / K_PELOTA)
+        limite = (1 - AIRE_PELOTA + R_PELOTA * self.margen / k) / (1 + R_PELOTA / k)
         return min(g, limite)
 
 
@@ -38,8 +40,49 @@ class Encuadre:
 # nota de uno a otro); lo que no llegue a compensar queda muy cerca
 K_PELOTA = 3.05
 R_PELOTA = 0.56          # radio de la pelota, en alturas de cabeza (medido: de 0,50 a 0,56)
-TOLERANCIA_PELOTA = 0.18
-AIRE_PELOTA = 0.04       # margen de la pelota hasta el borde de lo que se ve (fracción del hueco)
+# en las fotos reales de CANTAIRES la pelota va de 2,3 a 3,3 cabezas bajo el pelo: con un 18 % no
+# llegaba y la pelota de unos quedaba más arriba que la de otros (el usuario: «no salen todos en una
+# misma medida»). Con la guía del equipo (K_EQUIPO) y un 35 %, pelo y pelota quedan en su línea
+TOLERANCIA_PELOTA = 0.35
+# ...pero al ver Escoleta (01-12-2026) el usuario quiere a todos los niños del MISMO tamaño, como
+# _U1A4293 («la primera imagen es correcta»): achicar a uno para subirle la pelota hacía que el
+# recorte se saliera de la foto (imagen duplicada por el reflejo). Así que no se compensa: 0
+COMPENSAR_PELOTA = False
+# la distancia pelo-pelota (en cabezas) del equipo cargado: la mediana de sus jugadores (motor la
+# pone al preparar o generar un equipo de básquet). La guía de la pelota sale de ella, así el
+# jugador del medio sale a su tamaño normal y los demás se compensan lo justo
+K_EQUIPO = None
+K_EQUIPO_LIMITES = (1.6, 4.5)    # fuera de esto, la pelota no es la que lleva en las manos
+
+
+def k_pelota():
+    """Cabezas del pelo al centro de la pelota que marcan la guía: la del equipo o la de siempre."""
+    return K_EQUIPO or K_PELOTA
+
+
+def k_equipo(jugadores):
+    """La mediana de la distancia pelo-pelota (en cabezas) de los jugadores solos con pelota, o
+    None si no hay ninguno. jugadores: los de motor (con sus puntos y pelotas marcadas)."""
+    from .pelota import de_jugador
+    ks = []
+    for j in jugadores:
+        p = getattr(j, "puntos", None)
+        if p is None or getattr(p, "grupo", None) or getattr(j, "tipo", "jugador") != "jugador" \
+                or not getattr(j, "incluido", True) or not p.alto_cabeza:
+            continue
+        bolas = de_jugador(j)
+        if bolas:
+            k = (bolas[0][1] - p.cabeza) / p.alto_cabeza
+            if K_EQUIPO_LIMITES[0] <= k <= K_EQUIPO_LIMITES[1]:
+                ks.append(k)
+    if not ks:
+        return None
+    ks.sort()
+    n = len(ks)
+    return round(ks[n // 2] if n % 2 else (ks[n // 2 - 1] + ks[n // 2]) / 2, 3)
+# margen de la pelota hasta el borde de lo que se ve (fracción del hueco). Era 0,04: con la pelota
+# justo en ese margen el usuario la vio cortada (el círculo encontrado puede quedarse algo corto)
+AIRE_PELOTA = 0.06
 DESPLAZAR_PELOTA = 0.12  # cuánto se puede mover de lado (fracción del ancho) para que quepa la pelota
 
 
@@ -65,6 +108,9 @@ def zona(plantilla):
     z = {"aire": aire(id_), "margen_grupo": preajustes.grupo(id_).get("margen"),
          "preajuste_solo": preajustes.solo(id_), "aire_pelota": preajustes.pelota(id_),
          "aire_pelota_grupo": preajustes.pelota(id_, grupo=True)}
+    evitar = _zonas_escudo(plantilla)
+    if evitar:
+        z["evitar"] = evitar
     h = next((h for h in plantilla.get("huecos", []) if "circulo" in h), None)
     if h is None:
         return z
@@ -74,6 +120,138 @@ def zona(plantilla):
     cx = ((c[0] + c[2]) / 2 - r[0]) / w
     return dict(z, cx=cx, cy=((c[1] + c[3]) / 2 - r[1]) / a, r=radio,
                 tapa=cx - radio + 0.24 * 2 * radio, aspecto=w / a)
+
+
+_cajas_escudo = {}
+
+
+def _zonas_escudo(plantilla):
+    """Dónde va el escudo encima de la foto (productos de un hueco, como el 15x20 y el de pared),
+    en fracciones del hueco: (x0, y0, x1, y1). El escudo del club se pone centrado y dentro de la
+    caja del de la plantilla, así que esa caja lo cubre siempre."""
+    huecos = plantilla.get("huecos", [])
+    if len(huecos) != 1 or not plantilla.get("_carpeta"):
+        return []
+    r = huecos[0]["rect"]
+    w, a = r[2] - r[0], r[3] - r[1]
+    out = []
+    encima = plantilla.get("encima")
+    if not isinstance(encima, list):          # las cartas: 'encima' es un archivo, no capas
+        return []
+    for c in encima:
+        if not isinstance(c, dict) or not c.get("escudo") or "x" not in c:
+            continue
+        ruta = __import__("os").path.join(plantilla["_carpeta"], c["archivo"])
+        if ruta not in _cajas_escudo:
+            try:
+                with Image.open(ruta) as im:
+                    _cajas_escudo[ruta] = im.size
+            except OSError:
+                _cajas_escudo[ruta] = None
+        tam = _cajas_escudo[ruta]
+        if tam:
+            out.append(((c["x"] - r[0]) / w, (c["y"] - r[1]) / a,
+                        (c["x"] + tam[0] - r[0]) / w, (c["y"] + tam[1] - r[1]) / a))
+    return out
+
+
+# lo que se deja entre el escudo y el niño o la pelota (fracción del ancho del hueco)
+AIRE_ESCUDO = 0.015
+
+
+def _toca_escudo(p, caja, zona, cuerpo=True):
+    """¿El escudo queda encima del niño (su silueta) o de la pelota? Medido en el hueco.
+    cuerpo=False: solo la pelota."""
+    evitar = (zona or {}).get("evitar")
+    if not evitar:
+        return False
+    a, w = caja.y1 - caja.y0, caja.x1 - caja.x0
+    asp = w / a
+    m = AIRE_ESCUDO
+    for ex0, ey0, ex1, ey1 in evitar:
+        ex0, ex1 = ex0 - m, ex1 + m
+        ey0, ey1 = ey0 - m * asp, ey1 + m * asp
+        for bx, by, br in getattr(p, "pelotas", None) or []:
+            cx = (bx * p.ancho - caja.x0) / w
+            cy = (by * p.alto - caja.y0) / a
+            rx, ry = br * p.alto * 1.1 / w, br * p.alto * 1.1 / a
+            # el círculo (algo más grande, por si se quedó corto) contra la caja
+            dx = max(ex0 - cx, 0, cx - ex1) / rx
+            dy = max(ey0 - cy, 0, cy - ey1) / ry
+            if dx * dx + dy * dy < 1:
+                return True
+        for fy, fx0, fx1 in (getattr(p, "perfil", None) or ()) if cuerpo else ():
+            y = (fy * p.alto - caja.y0) / a
+            if ey0 <= y <= ey1:
+                x0, x1 = (fx0 * p.ancho - caja.x0) / w, (fx1 * p.ancho - caja.x0) / w
+                if x1 > ex0 and x0 < ex1:
+                    return True
+    return False
+
+
+# cuánto se puede acercar (<1) o alejar (>1) al niño desde su tamaño para cumplir lo de abajo
+ZOOMS_CENTRADO = sorted({round(1.0 + k * 0.01, 2) for k in range(-25, 41)}, key=lambda z: (abs(z - 1), z))
+
+
+def _centrado(p, caja, aspecto, zona):
+    """Básquet, jugador solo (el usuario, 01-12-2026): siempre CENTRADO (nunca se mueve de lado),
+    el pelo en su línea, la pelota entera con su margen, el escudo sin tapar la pelota ni al niño
+    y sin imagen duplicada (el reflejo de lo que se sale de la foto). Solo se le acerca o aleja,
+    lo mínimo. Por arriba y por abajo no se sale nunca de la foto; por los lados, como mucho
+    LADO_SIN_NADIE del ancho y solo si en esa franja no hay nada del niño ni de la pelota (el
+    reflejo copia fondo y no se ve nada duplicado). Si no hay manera, se cede primero en el
+    escudo sobre el cuerpo (nunca sobre la pelota) y, por último, se queda como estaba."""
+    W, H = p.ancho, p.alto
+    top = p.cabeza * H
+    alto0 = caja.y1 - caja.y0
+    arriba = (top - caja.y0) / alto0
+    cx = (caja.x0 + caja.x1) / 2
+    izq_libre, der_libre = _fondo_a_los_lados(p)
+    con_pelota = bool(getattr(p, "pelotas", None))
+
+    def prueba(z, lados, cuerpo):
+        a = alto0 * z
+        an = a * aspecto
+        y = top - arriba * a
+        if y < -0.5 or y + a > H + 0.5:
+            return None
+        fuera_izq, fuera_der = an / 2 - cx, cx + an / 2 - W
+        if fuera_izq > 0.5 and not (lados and fuera_izq <= min(izq_libre, LADO_SIN_NADIE * an)):
+            return None
+        if fuera_der > 0.5 and not (lados and fuera_der <= min(der_libre, LADO_SIN_NADIE * an)):
+            return None
+        c = Caja(cx - an / 2, y, cx + an / 2, y + a)
+        if con_pelota and not _pelota_cabe(p, c, zona):
+            return None
+        if _toca_escudo(p, c, zona, cuerpo=cuerpo):
+            return None
+        return c
+
+    for lados, cuerpo in ((False, True), (True, True), (False, False), (True, False)):
+        for z in ZOOMS_CENTRADO:
+            c = prueba(z, lados, cuerpo)
+            if c is not None:
+                return c
+    return caja
+
+
+LADO_SIN_NADIE = 0.08     # (con 0,04 no cabía _U1A4296 de Escoleta centrado y sin escudo en la pelota)
+
+
+def _fondo_a_los_lados(p):
+    """Cuánto fondo (px) hay entre el borde izquierdo / derecho de la foto y lo más cercano del
+    niño o de su pelota. Sin silueta, nada (no se arriesga)."""
+    perfil = getattr(p, "perfil", None)
+    if not perfil:
+        return 0.0, 0.0
+    W = p.ancho
+    x0 = min(f[1] for f in perfil) * W
+    x1 = max(f[2] for f in perfil) * W
+    for bx, by, br in getattr(p, "pelotas", None) or []:
+        x0 = min(x0, bx * W - br * p.alto * 1.1)
+        x1 = max(x1, bx * W + br * p.alto * 1.1)
+    # el reflejo de una franja de ancho d copia lo que hay a d del borde: con un 15 % de seguridad
+    return max(0.0, x0) * 0.85, max(0.0, W - x1) * 0.85
 
 
 def calcular(p, aspecto, enc, ajuste=None, zona=None):
@@ -102,12 +280,62 @@ def calcular(p, aspecto, enc, ajuste=None, zona=None):
         ancho = alto * aspecto
         ref = p.cara_x if enc.referencia == "cara" else (p.cara_x + p.cuerpo_x) / 2
         cx = ref * p.ancho + enc.centro * ancho
+        if _es_basquet():
+            # básquet: centrado lo que se VE del jugador junto con su pelota (el usuario: «que se
+            # vean centradas las jugadoras y jugadores»); con la pelota a un lado, centrar solo
+            # cara y tronco dejaba el conjunto descompensado
+            arriba_px = p.cabeza * p.alto
+            fig = _centro_figura(p, arriba_px, arriba_px + (1 - enc.margen) * alto)
+            if fig is not None:
+                cx = fig + enc.centro * ancho
     y0 = p.cabeza * p.alto - enc.margen * alto
     cx -= ajuste.get("dx", 0.0) * ancho
     y0 -= ajuste.get("dy", 0.0) * alto
+    centrar = (not ajuste and not getattr(p, "grupo", None) and not (zona or {}).get("r")
+               and _es_basquet())
     if getattr(p, "pelotas", None):
-        return _con_pelotas(p, cx, y0, alto, aspecto, zona)
-    return Caja(cx - ancho / 2, y0, cx + ancho / 2, y0 + alto)
+        # básquet: el jugador solo no se mueve de lado para que quepa la pelota (siempre centrado)
+        caja = _con_pelotas(p, cx, y0, alto, aspecto, zona, desplazar=not centrar)
+    else:
+        caja = Caja(cx - ancho / 2, y0, cx + ancho / 2, y0 + alto)
+    if centrar:
+        caja = _centrado(p, caja, aspecto, zona)
+    return caja
+
+
+def _centro_figura(p, y0, y1):
+    """El centro (px) de lo que se ve del jugador entre y0 e y1 (px de la foto) junto con su
+    pelota: la mitad entre lo más a la izquierda y lo más a la derecha de la silueta y la pelota.
+    Las filas más anchas por un brazo o un mechón suelto no mandan: se toman los percentiles 5 y
+    95 de los bordes. None si no hay silueta (se queda el centro de siempre)."""
+    perfil = getattr(p, "perfil", None)
+    if not perfil:
+        return None
+    filas = [(fx0, fx1) for fy, fx0, fx1 in perfil if y0 <= fy * p.alto <= y1]
+    if len(filas) < 5:
+        return None
+    izq = float(np.percentile([f[0] for f in filas], 5)) * p.ancho
+    der = float(np.percentile([f[1] for f in filas], 95)) * p.ancho
+    for bx, by, br in getattr(p, "pelotas", None) or []:
+        izq = min(izq, (bx - br * p.alto / p.ancho) * p.ancho)
+        der = max(der, (bx + br * p.alto / p.ancho) * p.ancho)
+    return (izq + der) / 2
+
+
+def _es_basquet():
+    from . import deporte
+    return deporte.actual() == "basquet"
+
+
+def _pelota_cabe(p, caja, zona):
+    """¿Todas las pelotas se ven enteras, con su margen, dentro de este recorte?"""
+    aire = (zona or {}).get("aire_pelota") or AIRE_PELOTA
+    a, w = caja.y1 - caja.y0, caja.x1 - caja.x0
+    for bx, by, br in getattr(p, "pelotas", None) or []:
+        bx, by, br = bx * p.ancho, by * p.alto, br * p.alto
+        if (by + br > caja.y1 - aire * a or bx - br < caja.x0 + aire * w or bx + br > caja.x1 - aire * w):
+            return False
+    return True
 
 
 def pelota_principal(p):
@@ -121,7 +349,7 @@ def _alto_con_pelota(p, enc, alto):
     la pelota caiga a la altura de la guía (enc.altura_pelota). Se compensa como mucho un
     TOLERANCIA_PELOTA arriba o abajo del tamaño normal, para que no se note entre jugadores."""
     b = pelota_principal(p)
-    if b is None:
+    if b is None or not COMPENSAR_PELOTA:
         return alto
     hc = p.alto_cabeza * p.alto
     dist = (b[1] - p.cabeza) * p.alto            # del pelo al centro de la pelota (px)
@@ -131,12 +359,12 @@ def _alto_con_pelota(p, enc, alto):
     # el tamaño de un jugador normal sale de las dos guías (sin guía puesta a mano, es el de
     # siempre: la guía está a K_PELOTA cabezas del pelo), y cada uno se compensa para llevar su
     # pelota a la guía
-    base = K_PELOTA * hc / hueco
+    base = k_pelota() * hc / hueco
     objetivo = dist / hueco
     return min(base * (1 + TOLERANCIA_PELOTA), max(base * (1 - TOLERANCIA_PELOTA), objetivo))
 
 
-def _con_pelotas(p, cx, y0, alto, aspecto, zona):
+def _con_pelotas(p, cx, y0, alto, aspecto, zona, desplazar=True):
     """Básquet: el recorte ya calculado (jugador o grupo) se aleja lo justo para que cada
     pelota se vea entera con su margen (el del preajuste si lo hay), sin mover el pelo de
     su altura ni el centro."""
@@ -159,7 +387,7 @@ def _con_pelotas(p, cx, y0, alto, aspecto, zona):
             falta = min(falta, (bx - br) - izq)
         elif bx + br > der:
             falta = max(falta, (bx + br) - der)
-    tope = DESPLAZAR_PELOTA * ancho0
+    tope = DESPLAZAR_PELOTA * ancho0 if desplazar else 0.0
     cx += max(-tope, min(tope, falta))
 
     def peor(a):
@@ -174,6 +402,12 @@ def _con_pelotas(p, cx, y0, alto, aspecto, zona):
             i, d = vis if vis else (0.5, 0.5)
             r = max(r, (cx - (bx - br)) / max(1e-6, (0.5 - i - aire) * ancho),
                     (bx + br - cx) / max(1e-6, (d - aire - 0.5) * ancho))
+            if zona and zona.get("r") and "cx" in zona:
+                # imanes: la pelota ENTERA dentro del círculo, con su margen (mirar solo a la
+                # altura del centro dejaba la parte de abajo justo en la línea de corte)
+                ccx, ccy = cx + (zona["cx"] - 0.5) * ancho, y + zona["cy"] * a
+                radio = zona["r"] * ancho - aire * ancho
+                r = max(r, (np.hypot(bx - ccx, by - ccy) + br) / max(1e-6, radio))
         return r
 
     alto = _menor_que_cabe(alto, peor)

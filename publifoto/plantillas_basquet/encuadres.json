@@ -1,0 +1,14 @@
+{
+  "_nota": "Básquet con las plantillas de fútbol: encuadre medido en los jugadores de ejemplo de las plantillas de básquet (15 X 20: AMPOSTA 0,079 / 4,49 y CANTAIRES 0,081 / 4,81; CAL PARED: AMPOSTA 0,091 / 4,20). La pelota va a su guía (encuadre.py). Los productos que no están aquí usan el de fútbol y la regla de la pelota.",
+  "_tamano": "01-12-2026, el usuario con las fotos reales de CANTAIRES (2 - Escoleta): «la primera imagen es correcta, tiene que verse al niño así» (_U1A4293). Todos al tamaño de ese niño: la cabeza, el 23,6 % del alto en el 15x20 y el 26,2 % en el de pared.",
+  "15x20": {"margen": 0.08, "alto_rel": 4.24, "centro": 0.006, "referencia": "mixto"},
+  "_15x20_escudo": "01-12-2026, el usuario (Premini): «las 15x20 el logo arriba». El mismo sitio que en fútbol pero arriba: a 101 px del borde de arriba, como en fútbol del de abajo.",
+  "15x20_escudo": {"y": 101},
+  "pared": {"margen": 0.091, "alto_rel": 3.82, "centro": 0.005, "referencia": "mixto"},
+  "_pared_escudo": "01-12-2026, el usuario: «los calendarios de pared van con el logo arriba también». A 326 px del borde de arriba, como en fútbol del de abajo.",
+  "pared_escudo": {"y": 326},
+  "_imanes": "01-12-2026, el usuario (Premini): «los imanes un poco más alejados, pero solo un poco». Con el de fútbol (0,216 / 5,36) y la pelota entera dentro del círculo la cabeza quedaba en un 17-18 % del imán; con 6,1, un 16,4 % para todos (un 7 % más lejos).",
+  "imanes": {"margen": 0.216, "alto_rel": 6.1, "centro": -0.045, "referencia": "mixto"},
+  "_sobremesa": "01-12-2026, el usuario: «los calendarios de sobremesa, coge la plantilla del fútbol y encuadra los jugadores con las reglas del básquet». El de fútbol (0,1 / 3,73) en la misma proporción que el 15x20 de básquet frente al de fútbol (4,24 / 4,03 → 3,92): sitio para la pelota; y las mismas reglas (centrado, pelota entera, sin reflejo).",
+  "sobremesa": {"margen": 0.1, "alto_rel": 3.92, "centro": 0.0, "referencia": "mixto"}
+}

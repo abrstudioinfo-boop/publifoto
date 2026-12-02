@@ -267,6 +267,13 @@ def precargar(jugadores, plantilla, carta, sigue):
             traceback.print_exc()       # lo que falle aquí se verá (y se avisará) al pintarlo
 
 
+# cada deporte con su color y su icono (botones grandes de arriba): que nunca haya dudas
+COLOR_DEPORTE = {"futbol": "#0E9F66", "basquet": "#E8710A"}
+ICONO_DEPORTE = {"futbol": "⚽", "basquet": "🏀"}
+
+# productos que no salen marcados al entrar en cada deporte (se pueden marcar a mano)
+PRODUCTOS_FUERA = {"basquet": ("llaveros",)}
+
 # nombres cortos de los productos en sus botones (caben los siete en una fila)
 CORTOS = {"15x20": "15 x 20", "cartas": "Cartas", "imanes": "Imanes redondos", "imanes_rect": "Imanes rectangulares",
           "llaveros": "Llaveros", "pared": "Calendario de pared", "sobremesa": "Sobremesa"}
@@ -505,6 +512,7 @@ class Revision(QDialog):
         else:
             bolas = [nueva] if n == 1 else bolas[1:] + [nueva]
         j.pelotas_manual = bolas
+        motor.poner_guia_pelota(self.t)       # la guía del equipo cambia con esta pelota
         if "pelota" not in j.revisados:
             j.revisados.append("pelota")
         self.t.avisos = [x for x in self.t.avisos if not (x.foto == j.id and x.revisor == "pelota")]
@@ -515,6 +523,7 @@ class Revision(QDialog):
         j = self.actual()
         if j and j.pelotas_manual is not None:
             j.pelotas_manual = None
+            motor.poner_guia_pelota(self.t)       # la guía del equipo cambia con esta pelota
             self.pintar()
 
     def sin_pelota(self):
@@ -522,6 +531,7 @@ class Revision(QDialog):
         j = self.actual()
         if j:
             j.pelotas_manual = []
+            motor.poner_guia_pelota(self.t)       # la guía del equipo cambia con esta pelota
             if "pelota" not in j.revisados:
                 j.revisados.append("pelota")
             self.t.avisos = [x for x in self.t.avisos if not (x.foto == j.id and x.revisor == "pelota")]
@@ -1127,8 +1137,19 @@ class Ventana(QMainWindow):
         self.grupo_deporte.setExclusive(True)
         self.b_deportes = {}
         for d, texto in deporte.DEPORTES.items():
-            b = rol(QCheckBox(texto), "pastilla")
+            # dos botones grandes, cada uno con su color: siempre se ve en qué deporte se trabaja
+            b = QPushButton(f"{ICONO_DEPORTE[d]}  {texto.upper()}")
+            b.setCheckable(True)
+            b.setMinimumHeight(46)
             b.setCursor(Qt.PointingHandCursor)
+            color = COLOR_DEPORTE[d]
+            b.setStyleSheet(
+                f"QPushButton{{font-size:16px;font-weight:800;letter-spacing:2px;border-radius:12px;"
+                f"border:2px solid {color};color:{color};background:#FFFFFF;padding:6px 18px}}"
+                f"QPushButton:checked{{background:{color};color:#FFFFFF}}"
+                f"QPushButton:disabled{{border-color:#CFC6CD;color:#B9AAB6}}"
+                f"QPushButton:checked:disabled{{background:#CFC6CD;color:#FFFFFF}}")
+            b.setToolTip(f"Trabajar con equipos de {texto.lower()}: sus plantillas, sus escudos y sus encuadres")
             self.grupo_deporte.addButton(b)
             self.b_deportes[d] = b
             b.clicked.connect(lambda _=False, d=d: self.cambiar_deporte(d))
@@ -1250,13 +1271,16 @@ class Ventana(QMainWindow):
         cab.addWidget(tema.logo())
         cab.addSpacing(16)
         cab.addWidget(self.ceja_deporte, 0, Qt.AlignVCenter)
-        cab.addSpacing(12)
-        for b in self.b_deportes.values():
-            cab.addWidget(b, 0, Qt.AlignVCenter)
         cab.addStretch()
         for w in (self.b_abrir, self.b_plantillas, self.pastilla):
             cab.addWidget(w, 0, Qt.AlignVCenter)
         lay.addLayout(cab)
+        # fútbol | básquet, a lo ancho: el programa queda dividido en los dos deportes
+        deportes = QHBoxLayout()
+        deportes.setSpacing(12)
+        for b in self.b_deportes.values():
+            deportes.addWidget(b, 1)
+        lay.addLayout(deportes)
 
         # 01 fotos y 02 club
         fila = QHBoxLayout()
@@ -1325,13 +1349,11 @@ class Ventana(QMainWindow):
         f_texto.addWidget(self.txt_temporada, 1, 1)
         f_texto.addWidget(rol(QLabel("Plantilla de carta del equipo"), "suave"), 2, 0)
         f_texto.addWidget(self.combo_carta, 3, 0, 1, 2)
-        f_texto.addWidget(rol(QLabel("Imanes rectangulares: color de la franja · letras"), "suave"), 4, 0, 1, 2)
-        colores = QHBoxLayout()
-        colores.setSpacing(6)
+        # el color de la franja era de los imanes rectangulares (las felicitaciones de los colegios):
+        # de momento fuera, como el producto; los campos siguen para cuando se añadan
         for w in (self.b_color, self.txt_color, self.b_letras, self.txt_letras):
-            colores.addWidget(w)
-        colores.addStretch()
-        f_texto.addLayout(colores, 5, 0, 1, 2)
+            w.setParent(self)
+            w.hide()
         return f_texto
 
     # --- color de los imanes rectangulares ----------------------------------------
@@ -1619,8 +1641,8 @@ class Ventana(QMainWindow):
         pestañas.addStretch(1)
         v.addLayout(pestañas)
         aviso_sitio = ("Aquí van las plantillas de FÚTBOL. Las de básquet, en la otra pestaña." if futbol else
-                       "Aquí van las plantillas de BÁSQUET (se guardan aparte: las de fútbol no se tocan). "
-                       "Las que llevan «CB» en el nombre son de básquet.")
+                       "Aquí van las plantillas de BÁSQUET. Ya vienen todas con el programa: no hace falta subir nada. "
+                       "(Las que subas llevan «CB» en el nombre y se guardan aparte: las de fútbol no se tocan.)")
         if de != programa:
             aviso_sitio += f"\nEl programa sigue trabajando en {deporte.nombre(programa).lower()}."
         sitio = QLabel(aviso_sitio)
@@ -1629,8 +1651,9 @@ class Ventana(QMainWindow):
         v.itemAt(v.count() - 1).widget().setWordWrap(True)
         v.addWidget(rol(QLabel(
             ("Para poner la plantilla de un año nuevo, elige su archivo original.\n" if futbol else
-             "Lo más fácil: «Subir varias a la vez…» y elegir todos los archivos de la carpeta del club; el "
-             "programa sabe de qué producto es cada uno (el InDesign del sobremesa también).\n") +
+             "Las cartas son las de cada club; las demás, las de fútbol con el escudo del club de fondo y el "
+             "encuadre de básquet (pelo y pelota). Solo hace falta subir una carta de un club nuevo o un diseño "
+             "distinto: «Subir varias a la vez…» sabe de qué producto es cada archivo.\n") +
             "El programa la convierte, la prueba y, solo si sale bien, la usa a partir de ahora; si algo falla "
             "se queda la que había.\n«Encuadre…» cambia cómo sale el jugador (más cerca, más lejos, más arriba...)."),
             "suave"))
@@ -1648,10 +1671,7 @@ class Ventana(QMainWindow):
                 elegido.update(varias=rutas)
                 d.accept()
         varias.clicked.connect(pedir_varias)
-        filas = list(actualizar.ACTUALIZABLES.items()) + [
-            ("imanes_rect", ("Imanes rectangulares", None, "Los dibuja el programa: el color de la franja se elige "
-                                                         "en «Club»")),
-            ("llaveros", ("Llaveros", None, ""))]
+        filas = list(actualizar.ACTUALIZABLES.items()) + [("llaveros", ("Llaveros", None, ""))]
         for id_, (nombre, filtro, ayuda) in filas:
             fila = QHBoxLayout()
             etiqueta = QLabel(f"<b>{nombre}</b><br><span style='color:{tema.SUAVE};font-size:12px'>"
@@ -1663,9 +1683,9 @@ class Ventana(QMainWindow):
             b.setVisible(filtro is not None)
             e = QPushButton("Encuadre…")
             e.setEnabled(hay)
-            o = rol(QPushButton("Volver a la original" if futbol else "Quitar"), "enlace")
+            o = rol(QPushButton("Volver a la original" if futbol else "Volver a la del programa"), "enlace")
             o.setEnabled(actualizar.propia(id_))
-            o.setVisible(futbol or (filtro is not None and hay))
+            o.setVisible(True)
 
             def encuadrar(_=False, id_=id_):
                 if self.dialogo_encuadre(id_):
@@ -1686,9 +1706,9 @@ class Ventana(QMainWindow):
 
             def original(_=False, id_=id_, nombre=nombre):
                 pregunta = (f"¿Usar otra vez la plantilla de {nombre} que viene con el programa?" if futbol else
-                            f"¿Quitar la plantilla de básquet de {nombre}? Para volver a hacer ese producto en "
-                            "básquet habrá que subirla otra vez.")
-                if QMessageBox.question(d, "Volver a la original" if futbol else "Quitar plantilla",
+                            f"¿Volver a la plantilla de básquet de {nombre} que viene con el programa? La que "
+                            "subiste o el encuadre cambiado se quitan.")
+                if QMessageBox.question(d, "Volver a la original" if futbol else "Volver a la del programa",
                                         pregunta) == QMessageBox.Yes:
                     actualizar.restaurar(id_)
                     if id_ == "cartas" and not self._en_otro_deporte():
@@ -1803,11 +1823,19 @@ class Ventana(QMainWindow):
             b.setChecked(k == d)
             b.blockSignals(False)
         self.ceja_deporte.setText(f"[ {deporte.nombre().lower()} ]  fotos de equipo a productos".upper())
+        self.setWindowTitle(f"Publifoto · {deporte.nombre()}")
+        self.b_plantillas.setText(f"Plantillas de {deporte.nombre().lower()}…")
+        cambia = getattr(self, "_productos_de", None) != d
+        self._productos_de = d
         for id_, c in self.casillas.items():
             hay = productos.disponible(id_)
             nombre = CORTOS.get(id_, productos.NOMBRES.get(id_, id_).capitalize())
             c.blockSignals(True)
             c.setText(nombre if hay else f"{nombre} ⚠")
+            if cambia:
+                # al entrar en un deporte, sus productos de siempre: en básquet sin llaveros
+                # (el usuario, CB CANTAIRES 01-12-2026: «llaveros no hagas»); se pueden marcar
+                c.setChecked(hay and id_ not in PRODUCTOS_FUERA.get(d, ()))
             if not hay:
                 c.setChecked(False)
             c.setEnabled(hay)

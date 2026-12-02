@@ -310,6 +310,13 @@ def _pelotas(j):
         halladas = pelota.detectar(j.ruta, hc, silueta(j.ruta), cabezas=cabezas, ropa=ropa, cuello=cuello)
     except Exception:
         halladas = []
+    else:
+        # un círculo pequeño pegado al cuello es el escudo redondo de la camiseta, no la pelota
+        # (Preinfantil Femení: radio 0,34-0,40 cabezas a 0,3 cabezas del cuello; las pelotas de
+        # verdad, 0,45-0,6 de radio y bastante más abajo)
+        halladas = [h for h in halladas
+                    if not (h["pelota"][2] < 0.42 * hc and h["pelota"][1] < cuello + 0.8 * hc)
+                    and h["pelota"][1] >= cuello + 0.6 * hc]     # pegada al cuello, nunca (Cadet Blanc)
     # la más clara; en una foto de dos o más, otras solo si son seguras (muchas veces comparten una)
     elegidas = halladas[:1] + [h for h in halladas[1:] if h["segura"]][:n - 1]
     j.puntos = replace(j.puntos, pelotas=[p["pelota"] for p in elegidas] or None)

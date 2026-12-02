@@ -220,26 +220,33 @@ def _sitio_carta(col, encima, ventana, aire):
     import cv2
     tapa = cv2.dilate((encima > 0.25).astype(np.uint8), np.ones((81, 81), np.uint8)) > 0
     tapa[col["corte"]:] = False
-    dentro = cv2.erode((ventana > 0.5).astype(np.uint8), np.ones((2 * aire + 1, 2 * aire + 1), np.uint8)) > 0
+    # por abajo manda la línea dorada (con su propio margen): la ventana se alarga hacia abajo
+    # con su forma a la altura del corte, para que el margen de los lados no suba la pelota
+    v = (ventana > 0.5).astype(np.uint8)
+    c = min(int(col["corte"]), v.shape[0] - 1)
+    v[c:] = v[c]
+    dentro = cv2.erode(v, np.ones((2 * aire + 1, 2 * aire + 1), np.uint8)) > 0
     return tapa, dentro
 
 
-def _pelotas_caben(X, Y, s, med, col, tapa, dentro, aire):
-    """¿Las pelotas (puntos X, Y de la foto) quedan enteras en la carta con escala s?"""
+def _pelotas_caben(X, Y, s, med, col, tapa, dentro, aire, aire_corte=None):
+    """¿Las pelotas (puntos X, Y de la foto) quedan enteras en la carta con escala s?
+    aire_corte: el margen hasta la línea dorada, si es otro que 'aire' (básquet)."""
     Hc, Wc = dentro.shape
     cx = np.round(col["centro"] + (X - med["mid"]) * s).astype(int)
     cy = np.round(col["pelo"] + (Y - med["top"]) * s).astype(int)
-    if cy.max() > col["corte"] - aire:          # por encima de la línea dorada, con su margen
+    if cy.max() > col["corte"] - (aire if aire_corte is None else aire_corte):   # encima de la línea dorada
         return False
     if cx.min() < 0 or cx.max() >= Wc or cy.min() < 0:
         return False
     return bool(dentro[cy, cx].all() and not tapa[cy, cx].any())
 
 
-def ajustar_pelotas(med, bolas, col, encima, ventana, aire_pelota):
+def ajustar_pelotas(med, bolas, col, encima, ventana, aire_pelota, aire_corte=None, desplazar=None):
     """Básquet, jugador solo: se aleja lo justo (desde su escala de siempre) para que cada
     pelota quede entera, por encima de la línea dorada con su margen, dentro de la ventana y
-    sin textos encima. bolas: [(cx, cy, r)] en px de la foto."""
+    sin textos encima. bolas: [(cx, cy, r)] en px de la foto. desplazar: cuánto se puede mover de
+    lado como mucho (fracción del ancho de la foto de la carta); None, DESPLAZAR_PELOTA."""
     from .encuadre import DESPLAZAR_PELOTA
     Wc = ventana.shape[1]
     aire = int(aire_pelota * Wc)
@@ -252,9 +259,9 @@ def ajustar_pelotas(med, bolas, col, encima, ventana, aire_pelota):
     pasos = [0.0] + [v for k in range(1, 7) for v in (k, -k)]
     for _ in range(150):
         for k in pasos:
-            d = k / 6 * DESPLAZAR_PELOTA * ancho
+            d = k / 6 * (DESPLAZAR_PELOTA if desplazar is None else desplazar) * ancho
             m = dict(med, mid=med["mid"] - d / s)
-            if _pelotas_caben(X, Y, s, m, col, tapa, dentro, aire):
+            if _pelotas_caben(X, Y, s, m, col, tapa, dentro, aire, aire_corte):
                 return dict(m, s=float(s))
         s *= 0.99
     return dict(med, s=float(s))
@@ -482,16 +489,19 @@ def pelo(rgba, J, pecho=0.7, fundido=160):
     return res
 
 
-def alfa_cuerpo(J, silueta):
+def alfa_cuerpo(J, silueta, lados=0.06):
     """Alfa del cuerpo: BiRefNet de retrato en la persona entera (recortada con margen).
     Medido contra los recortes del usuario: coincide el 97 % del contorno a 3 px. Pasarlo
     solo por la mitad de arriba, a más resolución, salió peor (el empalme con las piernas).
-    J: foto uint8 HxWx3; silueta: máscara bool del análisis (baja resolución)."""
+    J: foto uint8 HxWx3; silueta: máscara bool del análisis (baja resolución).
+    lados: margen a cada lado (fracción del ancho de la silueta). En básquet, más: la silueta
+    del análisis no lleva la pelota y, con el 6 %, la pelota que sobresale salía cortada en recto
+    (el usuario, cartas de Premini)."""
     H, W = J.shape[:2]
     ys, xs = np.nonzero(silueta)
     f = W / silueta.shape[1]
     x0, x1, y0, y1 = xs.min() * f, xs.max() * f, ys.min() * f, ys.max() * f
-    mx, my = 0.06 * (x1 - x0), 0.03 * (y1 - y0)
+    mx, my = lados * (x1 - x0), 0.03 * (y1 - y0)
     x0, y0 = max(0, int(x0 - mx)), max(0, int(y0 - my))
     x1, y1 = min(W, int(x1 + mx)), min(H, int(y1 + my))
     a = np.zeros((H, W), np.float32)
@@ -499,9 +509,20 @@ def alfa_cuerpo(J, silueta):
     return a
 
 
+LADOS_BASQUET = 0.45
+
+
+def _basquet():
+    from . import deporte
+    return deporte.actual() == "basquet"
+
+
 def _huella(jugador):
     origen = jugador.ruta_recorte or ""
-    return [os.path.getmtime(jugador.ruta), origen, os.path.getmtime(origen) if origen else 0]
+    h = [os.path.getmtime(jugador.ruta), origen, os.path.getmtime(origen) if origen else 0]
+    if _basquet() and not origen:
+        h.append(f"lados{LADOS_BASQUET}")     # los recortes de antes cortaban la pelota: se rehacen
+    return h
 
 
 def en_cache(jugador):
@@ -600,7 +621,7 @@ def _preparar(jugador, cache):
     else:
         from .analisis import mascara
         sil, _ = mascara(Image.fromarray(J))
-        a = alfa_cuerpo(J, sil)
+        a = alfa_cuerpo(J, sil, LADOS_BASQUET if _basquet() else 0.06)
         cuerpo = np.dstack([J, np.clip(a * 255 + .5, 0, 255).astype(np.uint8)])
     # la colocación se mide en el cuerpo (como la sesión, en el recorte del usuario)
     med = medir_colocacion(Image.fromarray(cuerpo))
@@ -613,6 +634,146 @@ def _preparar(jugador, cache):
 
 
 # --- la pelota (básquet) en el recorte ------------------------------------------------
+
+def pelota_del_recorte(jugador, png=None):
+    """Básquet: la pelota que el detector (pelota.py) no ha visto, sacada del recorte de la carta.
+    La silueta del análisis no lleva la pelota y el recorte de retrato sí: lo que sobresale del
+    cuerpo y es redondo, del tamaño de una pelota, a la altura de las manos. Con la pelota de lado
+    delante de una lona con letras y círculos, el detector se perdía (Premini: 4 de 12).
+    Devuelve [cx, cy, r] (fracciones como pelota.py) o None."""
+    import cv2
+    from .analisis import silueta
+    png = png or (getattr(jugador, "carta", None) or (None,))[0]
+    p = jugador.puntos
+    if not png or p is None or getattr(p, "grupo", None) or not p.alto_cabeza:
+        return None
+    sil = silueta(jugador.ruta).astype(np.uint8)
+    h, w = sil.shape
+    a = np.asarray(Image.open(png).getchannel("A").resize((w, h), Image.BILINEAR)) > 128
+    hc = p.alto_cabeza * h
+    cuerpo = cv2.dilate(sil, np.ones((7, 7), np.uint8)) > 0
+    fuera = a & ~cuerpo
+    y0, y1 = int(max(0, p.cuello * h)), int(min(h, p.cuello * h + 4.5 * hc))   # (cadetes: 4,5)
+    fuera[:y0] = False
+    fuera[y1:] = False
+    n, et, st, _ = cv2.connectedComponentsWithStats(fuera.astype(np.uint8), 8)
+    if n <= 1:
+        return None
+    k = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    if st[k, cv2.CC_STAT_AREA] < np.pi * (0.22 * hc) ** 2:     # (media pelota de un cadete: 0,3 no llegaba)
+        return None
+    blob = (et == k).astype(np.uint8)
+    cont = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    pts = max(cont, key=len)[:, 0, :].astype(np.float64)
+    pegado = cv2.dilate(sil, np.ones((13, 13), np.uint8)) > 0
+    libres = pts[~pegado[pts[:, 1].astype(int), pts[:, 0].astype(int)]]
+    # la mancha entera, si es redonda y del tamaño de una pelota: la pelota casi rodeada por la
+    # mano y el brazo (cadetes: el borde libre es muy corto, pero lo que sobresale es la pelota)
+    (ex, ey), er = cv2.minEnclosingCircle(pts.astype(np.float32))
+    lleno = float(blob.sum()) / (np.pi * er * er) if er > 0 else 0
+    redonda = (0.42 * hc <= er <= 0.8 * hc and lleno >= 0.6)
+    if len(libres) < 20:
+        return [float(ex / w), float(ey / h), float(er / h)] if redonda else None
+    # círculo por mínimos cuadrados (Kåsa) con el borde libre, el que no toca al niño; se repite
+    # con los puntos que encajan (los dedos encima de la pelota tuercen el contorno)
+    X, Y = libres[:, 0], libres[:, 1]
+    usar = np.ones(len(X), bool)
+    for _ in range(4):
+        A = np.c_[X[usar], Y[usar], np.ones(usar.sum())]
+        sol = np.linalg.lstsq(A, -(X[usar] ** 2 + Y[usar] ** 2), rcond=None)[0]
+        cx, cy = -sol[0] / 2, -sol[1] / 2
+        r = np.sqrt(max(1e-6, cx ** 2 + cy ** 2 - sol[2]))
+        nuevo = np.abs(np.hypot(X - cx, Y - cy) - r) < 0.08 * r
+        if nuevo.sum() < 30 or np.array_equal(nuevo, usar):
+            break
+        usar = nuevo
+    if not (0.4 * hc <= r <= 0.85 * hc):
+        return [float(ex / w), float(ey / h), float(er / h)] if redonda else None
+    ajuste = np.abs(np.hypot(X - cx, Y - cy) - r) < 0.08 * r
+    # que encajen bastantes y que cubran al menos un tercio de la vuelta (no un trozo de brazo);
+    # si encajan casi todos y es del tamaño de una pelota, basta un cuarto (cadetes)
+    ang = np.arctan2(Y[ajuste] - cy, X[ajuste] - cx)
+    vuelta = len(np.unique(np.floor((ang + np.pi) / (2 * np.pi) * 36))) / 36
+    bien = ajuste.mean() >= 0.55 and vuelta >= 0.33
+    casi = ((ajuste.mean() >= 0.9 and vuelta >= 0.25) or (ajuste.mean() >= 0.97 and vuelta >= 0.12)) \
+        and 0.38 * hc <= r <= 0.75 * hc
+    if not (bien or casi):
+        return [float(ex / w), float(ey / h), float(er / h)] if redonda else None
+    return [float(cx / w), float(cy / h), float(r / h)]
+
+
+def pelota_cerca(jugador, png=None):
+    """Básquet, último recurso: la pelota buscada como círculo (Hough, pelota.py) solo donde puede
+    estar: lo que sobresale del cuerpo en el recorte de la carta o, si no sobresale nada (la
+    silueta ya lleva la pelota), alrededor de las manos; del tamaño de una pelota, con el borde
+    claro y nunca pegada al cuello. En toda la foto, las letras y círculos de la lona del fondo
+    tapaban a la pelota (Cadet Blanc). Devuelve [cx, cy, r] (fracciones) o None."""
+    import cv2
+    from . import pelota
+    from .analisis import abrir, silueta
+    png = png or (getattr(jugador, "carta", None) or (None,))[0]
+    p = jugador.puntos
+    if p is None or getattr(p, "grupo", None) or not p.alto_cabeza:
+        return None
+    im = abrir(jugador.ruta)
+    im.draft("RGB", (2048, 2048))
+    im = im.convert("RGB")
+    im.thumbnail((1024, 1024))
+    rgb = np.asarray(im)
+    H, W = rgb.shape[:2]
+    hc = p.alto_cabeza * H
+    gris = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    bordes = cv2.Canny(cv2.GaussianBlur(gris, (3, 3), 0), 40, 120) > 0
+    y_min, y_max = p.cuello * H + 0.6 * hc, p.cuello * H + 4.5 * hc
+    fuera = None
+    zonas = []
+    if png and os.path.exists(png):
+        sil = cv2.resize(silueta(jugador.ruta).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST)
+        a = np.asarray(Image.open(png).getchannel("A").resize((W, H), Image.BILINEAR)) > 128
+        fuera = a & ~(cv2.dilate(sil, np.ones((7, 7), np.uint8)) > 0)
+        fuera[:int(max(0, y_min - hc))] = False
+        fuera[int(min(H, y_max)):] = False
+        n, et, st, _ = cv2.connectedComponentsWithStats(fuera.astype(np.uint8), 8)
+        for k in range(1, n):
+            if st[k, cv2.CC_STAT_AREA] >= np.pi * (0.12 * hc) ** 2:
+                x, y, w, h = st[k, :4]
+                zonas.append((x, y, x + w, y + h))
+    if not zonas:
+        for mx, my in pelota._manos(rgb):
+            zonas.append((mx - 1, my - 1, mx + 1, my + 1))
+    if not zonas:
+        return None
+    m = 0.9 * hc
+    x0 = int(max(0, min(z[0] for z in zonas) - m))
+    y0 = int(max(0, min(z[1] for z in zonas) - m))
+    x1 = int(min(W, max(z[2] for z in zonas) + m))
+    y1 = int(min(H, max(z[3] for z in zonas) + m))
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return None
+    cands = pelota._circulos(gris[y0:y1, x0:x1], int(0.38 * hc), int(0.68 * hc), n=30)
+    if cands is None:
+        return None
+    mejor = None
+    yy, xx = np.ogrid[:H, :W]
+    for cx, cy, r in cands[0]:
+        cx, cy, r = float(cx) + x0, float(cy) + y0, float(r)
+        if not (y_min <= cy <= y_max and 0.38 * hc <= r <= 0.7 * hc):
+            continue
+        b = pelota._borde(bordes, cx, cy, r)
+        if b < 0.45:
+            continue
+        cubre = 0.0
+        if fuera is not None and fuera.any():
+            dentro = (xx - cx) ** 2 + (yy - cy) ** 2 < (1.05 * r) ** 2
+            cubre = float((fuera & dentro).sum()) / max(1.0, float(fuera.sum()))
+        nota = b + 0.5 * cubre
+        if mejor is None or nota > mejor[0]:
+            mejor = (nota, cx, cy, r)
+    if mejor is None:
+        return None
+    _, cx, cy, r = mejor
+    return [cx / W, cy / H, r / H]
+
 
 VERSION_PELOTA = 1
 

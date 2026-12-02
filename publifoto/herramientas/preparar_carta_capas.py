@@ -492,8 +492,8 @@ def equipo_libre(archivo):
         raise ValueError(f"«{os.path.basename(archivo)}»: el nombre del archivo tiene que decir de qué equipo es.")
     nombre = re.sub(r"[_]+", " ", base).strip().upper()
     # para reconocer el escudo del club: sin las palabras que llevan todos los clubs
-    comunes = {"club", "basquet", "basket", "basketball", "bàsquet", "esportiu", "deportivo", "plantilla",
-               "masculi", "femeni", "masculino", "femenino", "mixt", "mixto"}
+    # (masculí / femení sí cuentan: separan la carta masculina de la femenina del mismo club)
+    comunes = {"club", "basquet", "basket", "basketball", "bàsquet", "esportiu", "deportivo", "plantilla"}
     buscar = [w for w in re.split(r"[^a-z0-9]+", plano) if len(w) >= 3 and w not in comunes] or [clave]
     return clave, nombre, nombre, buscar
 

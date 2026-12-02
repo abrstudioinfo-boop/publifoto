@@ -11,6 +11,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from . import productos
 from .analisis import analizar
 
@@ -179,8 +181,17 @@ def _acabar_preparar(trabajo, previos, avisos):
     for j in trabajo.jugadores:
         if j.id not in previos and j.incluido:
             j.incluido = j.tipo != "equipo"
+    poner_guia_pelota(trabajo)
     trabajo.avisos = filtrar_avisos(trabajo, avisos)
     return trabajo
+
+
+def poner_guia_pelota(trabajo):
+    """Básquet: la guía de la pelota sale de la mediana del equipo (encuadre.K_EQUIPO), para que
+    todos lleven pelo y pelota en su línea compensando lo mínimo. En fútbol, ninguna."""
+    from . import encuadre
+    encuadre.K_EQUIPO = encuadre.k_equipo(trabajo.jugadores) if trabajo.deporte == "basquet" else None
+    return encuadre.K_EQUIPO
 
 
 def filtrar_avisos(trabajo, avisos):
@@ -270,6 +281,7 @@ def generar(trabajo, progreso=print):
     haciéndolos de uno en uno."""
     from . import deporte
     deporte.poner(trabajo.deporte)     # cada equipo con las plantillas de su deporte
+    poner_guia_pelota(trabajo)         # la de este equipo (con las pelotas marcadas a mano)
     for j in trabajo.jugadores:
         j.retocar = trabajo.retocar_piel
     productos.limpiar_cache()
@@ -302,12 +314,84 @@ def _recortar_cartas(trabajo, progreso):
             progreso(f"Recortando para cartas {j.nombre} ({i}/{len(jug)})")
             try:
                 j.carta = carta_auto.preparar(j)
+                _pelota_del_recorte(trabajo, j)
             except Exception as e:
                 j.carta = None
                 trabajo.avisos.append(revision.Aviso(j.id, "recorte", "error",
                                                      f"No se ha podido recortar para la carta: {e}", "cartas"))
+        _tamano_cartas_equipo(trabajo, jug)
     finally:
         carta_auto.liberar_modelo()
+
+
+RADIO_MIN_PELOTA = 0.48     # cabezas: menos que esto, el detector se ha quedado corto
+RADIO_TIPICO_PELOTA = 0.52  # el de las pelotas medidas en CANTAIRES (0,5-0,57)
+
+
+def _tamano_cartas_equipo(trabajo, jug):
+    """Básquet: el tamaño de la cabeza en las cartas de este equipo (la mediana) para que todos
+    salgan parecidos (cartas.CABEZA_EQUIPO); con la pelota alta, un niño salía mucho más grande
+    que los demás (Escoleta: «el primer y el tercer niño están diferentes»)."""
+    from PIL import Image
+    from . import cartas
+    cartas.CABEZA_EQUIPO = None
+    if trabajo.deporte != "basquet":
+        return
+    p = productos.cargar_plantilla("cartas")
+    cabezas = []
+    for j in jug:
+        if not j.carta or getattr(j.puntos, "grupo", None) or not j.puntos.alto_cabeza:
+            continue
+        try:
+            rec = Image.open(j.carta[0]).convert("RGBA")
+            _, med = cartas.colocacion(p, j, rec, dict(j.carta[1]), trabajo.carta)
+            cabezas.append(med["s"] * productos.puntos_y_giro(j, p)[0].alto_cabeza * rec.size[1])
+        except Exception:
+            continue
+    if len(cabezas) >= 2:
+        cabezas.sort()
+        n = len(cabezas)
+        cartas.CABEZA_EQUIPO = cabezas[n // 2] if n % 2 else (cabezas[n // 2 - 1] + cabezas[n // 2]) / 2
+
+
+def _pelota_del_recorte(trabajo, j):
+    """Básquet: la pelota sacada del recorte de la carta (carta_auto.pelota_del_recorte). Si el
+    detector no la ha visto, es la que vale; si la ha visto en el mismo sitio, también, porque
+    el detector se queda corto de tamaño (de un 5 a un 37 % en Premini) y la pelota salía justa.
+    Lo marcado a mano manda siempre. Así todos los productos la dejan entera."""
+    from . import carta_auto, pelota
+    if trabajo.deporte != "basquet" or j.tipo != "jugador" or j.pelotas_manual is not None \
+            or not j.carta or getattr(j.puntos, "grupo", None):
+        return
+    base = carta_auto.rutas_cache(j)[0]
+    bola = carta_auto.pelota_del_recorte(j, base if os.path.exists(base) else j.carta[0])
+    if not bola:
+        # sin la del recorte, la buscada solo donde puede estar (junto a lo que sobresale del
+        # cuerpo o a las manos), más fiable que la del detector en toda la foto (Cadet Blanc)
+        bola = carta_auto.pelota_cerca(j, base if os.path.exists(base) else j.carta[0])
+    if not bola:
+        # sin ninguna de las dos, la del detector; pero si es más pequeña que una pelota de verdad
+        # (0,5-0,57 cabezas de radio), se le pone el tamaño típico: con 0,38 la pelota real
+        # acababa más abajo y en la carta tocaba la línea dorada (Escoleta _U1A4293)
+        antes = pelota.de_jugador(j)
+        hc = j.puntos.alto_cabeza
+        if antes and hc and antes[0][2] < RADIO_MIN_PELOTA * hc:
+            from dataclasses import replace as _replace
+            b = list(antes[0])
+            b[2] = RADIO_TIPICO_PELOTA * hc
+            j.puntos = _replace(j.puntos, pelotas=[b] + [list(x) for x in antes[1:]])
+            j.carta = carta_auto.con_pelotas(j, (base, j.carta[1]) if os.path.exists(base) else j.carta)
+        return
+    # la del recorte manda siempre: es lo redondo que sobresale del cuerpo, del tamaño de una
+    # pelota. El detector se equivocaba con el escudo redondo de la camiseta (Preinfantil
+    # Femení: «SO FEMENÍ» en el pecho) y la pelota de verdad salía cortada
+    antes = pelota.de_jugador(j)
+    H, W = j.puntos.alto, j.puntos.ancho
+    otras = [list(b) for b in antes[1:]
+             if np.hypot((bola[0] - b[0]) * W, (bola[1] - b[1]) * H) > 0.6 * bola[2] * H]
+    from dataclasses import replace as _replace
+    j.puntos = _replace(j.puntos, pelotas=[bola] + otras)
+    j.carta = carta_auto.con_pelotas(j, (base, j.carta[1]) if os.path.exists(base) else j.carta)
 
 
 def _generar_producto(trabajo, id_, progreso, hilos):
