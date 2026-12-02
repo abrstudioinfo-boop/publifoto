@@ -1,5 +1,5 @@
 # Monta Publifoto en ordenadores de GitHub: .dmg para Mac con chip Apple (M1 o posterior)
-# y para Mac Intel, y la carpeta con Publifoto.exe para Windows.
+# y la carpeta con Publifoto.exe para Windows. (Mac Intel ya no: el usuario, 02-12-2026.)
 # Se lanza solo al subir cambios, o a mano en Actions > "Montar Publifoto" > Run workflow.
 # Los montajes quedan para descargar en la página del montaje, en "Artifacts".
 name: Montar Publifoto
@@ -15,10 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # solo Mac con chip Apple (el usuario, 02-12-2026: «no hagas Mac Intel, solo Mac»)
           - runner: macos-15
             nombre: Publifoto-Mac-chip-Apple
-          - runner: macos-15-intel
-            nombre: Publifoto-Mac-Intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
