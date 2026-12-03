@@ -1,5 +1,6 @@
 """Ventana del Programa Publifoto (PySide6)."""
 import json
+import math
 import os
 import re
 import sys
@@ -291,6 +292,11 @@ class Revision(QDialog):
                             "Controlador del encuadre · arrastra para mover, rueda para acercar o alejar")
         self._solo = set(fotos) if fotos else None
         self._cerrada = False
+        self.modo_pre = preajustes      # controlador de preajustes (lo colocado vale para todos)
+        self._cand = {}                 # preajuste de los solos que se está colocando, por producto
+        self._deshacer = []
+        self._med_carta = {}
+        self._tope = None
         self.resize(1000, 760)
         self.t = trabajo
         self._ir_a = foto
@@ -313,23 +319,47 @@ class Revision(QDialog):
         izq.addWidget(self.lista, 1)
         lay.addLayout(izq, 1)
         der = QVBoxLayout()
+        if preajustes:
+            explica = rol(QLabel("<b>Preajustes</b> · Lo que colocas en un jugador solo se aplica a <b>todos los "
+                                 "jugadores solos</b> de ese producto, y lo que ves en cada uno es exactamente como "
+                                 "saldrá: cambia de jugador para comprobarlo. No se guarda nada hasta que pulsas "
+                                 "«Guardar preajuste»."), "aviso")
+            explica.setWordWrap(True)
+            der.addWidget(explica)
         self.vista = tema.Vista()
         self.vista.setMinimumSize(520, 620)
         der.addWidget(self.vista, 1)
+        # lo que tiene puesto esta foto (o el preajuste) y si un movimiento no se ha podido hacer
+        self.lbl_estado = rol(QLabel(), "suave")
+        self.lbl_estado.setWordWrap(True)
+        self.lbl_estado.setAlignment(Qt.AlignCenter)
+        der.addWidget(self.lbl_estado)
         botones = QGridLayout()
-        for txt, d, f, c in [("▲ Subir", (0, 0.01, 1), 0, 1), ("◀ Izquierda", (0.01, 0, 1), 1, 0),
-                             ("Derecha ▶", (-0.01, 0, 1), 1, 2), ("▼ Bajar", (0, -0.01, 1), 2, 1),
+        # los botones y las flechas mueven AL JUGADOR hacia donde dicen (como al arrastrarlo)
+        self._b_lado = []
+        for txt, d, f, c in [("▲ Subir", (0, -0.01, 1), 0, 1), ("◀ Izquierda", (-0.01, 0, 1), 1, 0),
+                             ("Derecha ▶", (0.01, 0, 1), 1, 2), ("▼ Bajar", (0, 0.01, 1), 2, 1),
                              ("+ Acercar", (0, 0, 1.03), 0, 3), ("− Alejar", (0, 0, 1 / 1.03), 2, 3)]:
             b = QPushButton(txt)
             b.setAutoRepeat(True)
+            b.pressed.connect(self._punto_deshacer)
             b.clicked.connect(lambda _=False, d=d: self.mover(*d))
             botones.addWidget(b, f, c)
+            if d[0]:
+                self._b_lado.append(b)
         rest = QPushButton("Restablecer")
+        rest.setToolTip("Vuelve a como lo coloca el programa")
         rest.clicked.connect(self.restablecer)
         botones.addWidget(rest, 1, 1)
+        self.b_deshacer = QPushButton("Deshacer")
+        self.b_deshacer.setToolTip("Deshace el último movimiento (Ctrl+Z)")
+        self.b_deshacer.clicked.connect(self.deshacer)
+        botones.addWidget(self.b_deshacer, 1, 3)
         for txt, g, c in [("↺ Girar 0,5°", 0.5, 4), ("↻ Girar 0,5°", -0.5, 4)]:
             b = QPushButton(txt)
             b.setAutoRepeat(True)
+            b.setToolTip("El giro endereza al jugador en todos los productos")
+            b.pressed.connect(self._punto_deshacer)
             b.clicked.connect(lambda _=False, g=g: self.girar(g))
             botones.addWidget(b, 0 if g > 0 else 2, c)
         self.lbl_giro = QLabel()
@@ -383,16 +413,12 @@ class Revision(QDialog):
         self.lbl_pre = rol(QLabel(), "suave")
         self.lbl_pre.setWordWrap(True)
         der.addWidget(self.lbl_pre)
-        nota = rol(QLabel("El giro manual endereza al jugador en todos los productos; el encuadre se recalcula "
-                          "para que tenga las mismas medidas que los demás."), "suave")
-        nota.setWordWrap(True)
-        der.addWidget(nota)
         cerrar = rol(QPushButton("Listo"), "primario")
         cerrar.clicked.connect(self.accept)
         der.addWidget(cerrar)
         lay.addLayout(der, 2)
         self.producto.currentIndexChanged.connect(self.cambiar_producto)
-        self.lista.currentRowChanged.connect(lambda _: self.pintar())
+        self.lista.currentRowChanged.connect(lambda _: (setattr(self, "_tope", None), self.pintar()))
         # arrastrar la foto con el ratón para colocarla; la rueda acerca y aleja
         self._arrastre = None
         self._tam_arrastre = None
@@ -442,15 +468,134 @@ class Revision(QDialog):
     def ajuste(self, j):
         return self.t.ajustes.setdefault(self.plantilla["id"], {}).setdefault(j.id, {"dx": 0, "dy": 0, "zoom": 1})
 
+    # --- lo que se coloca: el retoque de la foto o, en el controlador de preajustes, el preajuste
+    def _pre_modo(self, j):
+        """¿Lo que se mueve es el preajuste de los jugadores solos (controlador de preajustes)?"""
+        return self.modo_pre and self._tipo_pre(j) == "solo"
+
+    def _cand_de(self, id_):
+        """El preajuste de los solos que se está colocando (empieza en el guardado)."""
+        from . import preajustes
+        if id_ not in self._cand:
+            self._cand[id_] = dict(preajustes.solo(id_) or {})
+        return self._cand[id_]
+
+    def _aj(self, p, j):
+        """El retoque a mano con el que se pinta: en el controlador de preajustes, ninguno (se ve
+        cómo sale cada jugador SOLO con el preajuste, igual que al generar)."""
+        return None if self._pre_modo(j) else self.t.ajustes.get(p["id"], {}).get(j.id)
+
+    def _zona(self, p, j):
+        z = encuadre.zona(p)        # (los preajustes pueden cambiar: se lee cada vez, es rápido)
+        if self._pre_modo(j):
+            z = dict(z, preajuste_solo=self._cand_de(p["id"]) or None)
+        return z
+
+    def _pre_carta(self, p, j):
+        return self._cand_de(p["id"]) if self._pre_modo(j) else cartas._LEER
+
+    def _geo(self, j):
+        """Dónde queda de verdad (lo que se genera): el recorte en la foto o, en las cartas, el
+        retoque que se aplica. None si aún no se sabe (carta sin recortar)."""
+        p = self.plantilla
+        if p["id"] == "cartas":
+            med = self._med_carta.get(j.id)
+            if med is None:
+                return None
+            a = cartas.ajuste_final(p, j, med, self._aj(p, j), self.t.carta, pre=self._pre_carta(p, j)) or {}
+            return np.array([a.get("zoom", 1.0), a.get("dx", 0.0), a.get("dy", 0.0)])
+        pts, _ = productos.puntos_y_giro(j, p)
+        c = encuadre.calcular(pts, aspecto(p), encuadre.Encuadre(**p["encuadre"]), self._aj(p, j), self._zona(p, j))
+        return np.array([c.x0, c.y0, c.x1, c.y1])
+
     def mover(self, dx, dy, zoom):
+        """Mueve al jugador (dx, dy en fracción de lo que se ve: + a la derecha y abajo) o lo
+        acerca (zoom > 1). Si las reglas no lo dejan (la pelota no cabría entera, la foto se
+        saldría...), no se apunta: así el control nunca se queda «cargado» sin hacer nada."""
         j = self.actual()
         if not j:
             return
-        a = self.ajuste(j)
-        a["dx"] += dx
-        a["dy"] += dy
-        a["zoom"] *= zoom
+        p = self.plantilla
+        if self._pre_modo(j) and not deporte.es_futbol():
+            dx = 0.0            # básquet: el preajuste nunca descentra (el jugador va centrado)
+        if not dx and not dy and zoom == 1:
+            return
+        obj = self._cand_de(p["id"]) if self._pre_modo(j) else self.ajuste(j)
+        copia = dict(obj)
+        antes = self._geo(j)
+        # (el retoque guardado va igual: dx > 0, el jugador más a la derecha; dy > 0, más abajo)
+        obj["dx"] = obj.get("dx", 0.0) + dx
+        obj["dy"] = obj.get("dy", 0.0) + dy
+        obj["zoom"] = obj.get("zoom", 1.0) * zoom
+        despues = self._geo(j)
+        bloqueado = False
+        if antes is not None and despues is not None:
+            # se apunta lo que se ha hecho DE VERDAD (si la pelota no deja acercar más, el tamaño
+            # que ha quedado y no el pedido): así un «alejar» después siempre se nota
+            self._apuntar_real(j, p, obj, despues)
+            if zoom != 1:
+                hecho = math.log(obj.get("zoom", 1.0) / copia.get("zoom", 1.0))
+                bloqueado = abs(hecho) < 0.25 * abs(math.log(zoom))
+            else:
+                bloqueado = np.allclose(antes, despues, atol=1e-3 if p["id"] == "cartas" else 0.5)
+        if bloqueado:
+            obj.clear()
+            obj.update(copia)
+            que = ("acercar más" if zoom > 1 else "alejar más" if zoom < 1 else
+                   "subir más" if dy < 0 else "bajar más" if dy > 0 else "moverlo más de lado")
+            self._tope = ("No se puede " + que + (": la pelota tiene que verse entera" if not deporte.es_futbol()
+                                                  else "") + " y la foto no puede quedarse corta.")
+        else:
+            self._tope = None
         self.pedir_pintar()
+
+    def _apuntar_real(self, j, p, obj, geo):
+        """Deja en obj (retoque o preajuste) lo que de verdad se aplica."""
+        if p["id"] == "cartas":
+            zoom, dx, dy = (float(v) for v in geo)
+            pre = {} if self._pre_modo(j) else (cartas.ajuste_carta(j, None) or {})
+            obj.update(dx=dx - pre.get("dx", 0.0), dy=dy - pre.get("dy", 0.0), zoom=zoom / pre.get("zoom", 1.0))
+            return
+        z = obj.get("zoom", 1.0)
+        obj["zoom"] = 1.0
+        g1 = self._geo(j)
+        h, h1 = geo[3] - geo[1], g1[3] - g1[1]
+        obj["zoom"] = h1 / h if h > 0 else z
+
+    def _punto_deshacer(self):
+        """Apunta cómo está todo antes de un movimiento (botón, tecla, rueda o arrastre)."""
+        j = self.actual()
+        if not j:
+            return
+        foto = (self.plantilla["id"], j.id)
+        estado = (foto, json.dumps(self.t.ajustes.get(foto[0], {}).get(j.id)), json.dumps(self._cand.get(foto[0])),
+                  j.giro, j.sin_giro_auto)
+        if not self._deshacer or self._deshacer[-1] != estado:
+            self._deshacer.append(estado)
+            del self._deshacer[:-200]
+
+    def deshacer(self):
+        while self._deshacer:
+            (id_, foto), aj, cand, giro, sin_auto = self._deshacer.pop()
+            j = next((x for x in self.t.jugadores if x.id == foto), None)
+            if j is None:
+                continue
+            aj, cand = json.loads(aj), json.loads(cand)
+            if (json.dumps(self.t.ajustes.get(id_, {}).get(foto)) == json.dumps(aj) and
+                    json.dumps(self._cand.get(id_)) == json.dumps(cand) and j.giro == giro and j.sin_giro_auto == sin_auto):
+                continue          # ya estaba así: el siguiente
+            if aj is None:
+                self.t.ajustes.get(id_, {}).pop(foto, None)
+            else:
+                self.t.ajustes.setdefault(id_, {})[foto] = aj
+            if cand is None:
+                self._cand.pop(id_, None)
+            else:
+                self._cand[id_] = cand
+            j.giro, j.sin_giro_auto = giro, sin_auto
+            self._tope = None
+            self.pintar()
+            return
 
     def pedir_pintar(self):
         """Repinta en cuanto el programa quede libre, una sola vez aunque lleguen muchos
@@ -467,6 +612,7 @@ class Revision(QDialog):
     def girar(self, grados):
         j = self.actual()
         if j:
+            self._punto_deshacer()
             j.giro = round(j.giro + grados, 2)
             if "inclinacion" not in j.revisados:
                 j.revisados.append("inclinacion")
@@ -475,9 +621,14 @@ class Revision(QDialog):
     def restablecer(self):
         j = self.actual()
         if j:
-            self.t.ajustes.get(self.plantilla["id"], {}).pop(j.id, None)
-            j.giro = 0.0
-            j.sin_giro_auto = False
+            self._punto_deshacer()
+            if self._pre_modo(j):
+                self._cand[self.plantilla["id"]] = {}         # la regla del programa, sin preajuste
+            else:
+                self.t.ajustes.get(self.plantilla["id"], {}).pop(j.id, None)
+                j.giro = 0.0
+                j.sin_giro_auto = False
+            self._tope = None
             self.pintar()
 
     def actual(self):
@@ -545,16 +696,87 @@ class Revision(QDialog):
     def _tipo_pre(self, j):
         return "grupo" if getattr(j.puntos, "grupo", None) else "solo"
 
+    @staticmethod
+    def _limpio(a, basquet=False):
+        """El preajuste sin lo que no cambia nada (y, en básquet, sin mover de lado)."""
+        a = a or {}
+        r = {}
+        for k in ("dx", "dy"):
+            if abs(a.get(k, 0.0)) > 1e-6 and not (basquet and k == "dx"):
+                r[k] = round(a[k], 5)
+        if abs(a.get("zoom", 1.0) - 1) > 1e-6:
+            r["zoom"] = round(a["zoom"], 5)
+        return r
+
+    @staticmethod
+    def _describir(a):
+        """El retoque o preajuste en palabras: «110 % de tamaño · 3 % más abajo»."""
+        a = a or {}
+        partes = []
+        if abs(a.get("zoom", 1.0) - 1) > 0.004:
+            partes.append(f"{a['zoom'] * 100:.0f} % de tamaño")
+        if abs(a.get("dy", 0.0)) > 0.004:
+            partes.append(f"{abs(a['dy']) * 100:.0f} % más {'abajo' if a['dy'] > 0 else 'arriba'}")
+        if abs(a.get("dx", 0.0)) > 0.004:
+            partes.append(f"{abs(a['dx']) * 100:.0f} % más a la {'derecha' if a['dx'] > 0 else 'izquierda'}")
+        return " · ".join(partes)
+
+    def _pendientes(self):
+        """Productos con un preajuste de los solos colocado y sin guardar."""
+        from . import preajustes
+        b = not deporte.es_futbol()
+        return [id_ for id_, c in self._cand.items()
+                if self._limpio(c, b) != self._limpio(preajustes.solo(id_), b)]
+
+    def _pintar_estado(self, j, p):
+        """Debajo de la foto: qué tiene puesto (en el controlador de preajustes, el preajuste) y,
+        si el último movimiento no se ha podido hacer, por qué."""
+        from . import preajustes
+        basquet = not deporte.es_futbol()
+        for b in self._b_lado:
+            b.setEnabled(not (self._pre_modo(j) and basquet))
+            b.setToolTip("En básquet el jugador va siempre centrado: el preajuste sube, baja, acerca o aleja"
+                         if self._pre_modo(j) and basquet else "")
+        if self._pre_modo(j):
+            c = self._limpio(self._cand_de(p["id"]), basquet)
+            txt = ("Preajuste de los jugadores solos: " + (self._describir(c) or "el del programa") +
+                   (" · SIN GUARDAR" if p["id"] in self._pendientes() else " · guardado"))
+        else:
+            aj = self._limpio(self.t.ajustes.get(p["id"], {}).get(j.id))
+            pre = (preajustes.grupo(p["id"]) if self._tipo_pre(j) == "grupo" else preajustes.solo(p["id"]))
+            if aj:
+                txt = "Esta foto, retocada a mano: " + self._describir(aj)
+            else:
+                txt = "Sin retocar: así lo coloca el programa" + (" (con tu preajuste)" if pre else "")
+            if getattr(j, "giro", 0):
+                txt += f" · girada {j.giro:+.1f}°".replace(".", ",")
+        if self._tope:
+            txt = "⚠ " + self._tope + "\n" + txt
+        self.lbl_estado.setText(txt)
+
     def pintar_preajuste(self, j):
         from . import preajustes
         p = self.plantilla
         tipo = self._tipo_pre(j)
         quien = "todas las fotos de dos o más" if tipo == "grupo" else "todos los jugadores solos"
-        self.b_pre.setText(f"Guardar como preajuste: {quien} en {p['nombre']}")
+        # los preajustes se colocan solo en su controlador («Preajustes»): en el de cada equipo se
+        # ve si hay uno, pero no se cambia sin querer
+        self.b_pre.setVisible(self.modo_pre)
+        self.b_quitar_pre.setVisible(self.modo_pre)
         hay = bool(preajustes.solo(p["id"]) if tipo == "solo" else preajustes.grupo(p["id"]))
+        if self.modo_pre and tipo == "solo":
+            self.b_pre.setText(f"Guardar preajuste: {quien} en {p['nombre']}")
+            self.b_pre.setEnabled(p["id"] in self._pendientes())
+            self.b_quitar_pre.setEnabled(hay or bool(self._limpio(self._cand_de(p["id"]))))
+            self.lbl_pre.setText("Así saldrán " + quien + f" en {p['nombre']}" +
+                                 (" (todavía sin guardar)." if p["id"] in self._pendientes() else "."))
+            return
+        self.b_pre.setEnabled(True)
+        self.b_pre.setText(f"Guardar como preajuste: {quien} en {p['nombre']}")
         self.b_quitar_pre.setEnabled(hay)
         self.lbl_pre.setText(("Hay un preajuste tuyo para " if hay else "Sin preajuste: sale con la regla del "
-                              "programa para ") + f"{quien} en {p['nombre']}.")
+                              "programa para ") + f"{quien} en {p['nombre']}" +
+                             ("." if self.modo_pre else " (se cambia en «Preajustes»)."))
 
     def guardar_preajuste(self):
         from . import preajustes
@@ -572,6 +794,10 @@ class Revision(QDialog):
                                     f"En esta foto hay {caras} caras, pero el programa no ha podido tomarla como "
                                     "foto de dos. No se guarda como preajuste de los jugadores solos (los movería "
                                     "a todos): usa la foto de un jugador solo.")
+            return
+        if self._pre_modo(j):
+            self._guardar_cand(id_)
+            self.pintar()
             return
         if QMessageBox.question(self, "Preajuste de encuadre",
                                 f"¿Guardar cómo está esta foto como el encuadre de {quien} en {p['nombre']}?\n\n"
@@ -620,6 +846,23 @@ class Revision(QDialog):
         self.t.ajustes.get(id_, {}).pop(j.id, None)
         self.pintar()
 
+    def _guardar_cand(self, id_, preguntar=True):
+        """Guarda el preajuste de los solos tal como se ve (exacto: es lo mismo que se pinta)."""
+        from . import preajustes
+        nombre = next((p["nombre"] for p in self.plantillas if p["id"] == id_), id_)
+        nuevo = self._limpio(self._cand_de(id_), not deporte.es_futbol())
+        if preguntar and QMessageBox.question(
+                self, "Guardar preajuste",
+                f"Todos los jugadores solos de {nombre} saldrán exactamente como los ves aquí, en este equipo y "
+                "en los siguientes. ¿Guardar?") != QMessageBox.Yes:
+            return False
+        if nuevo:
+            preajustes.guardar("solo", id_, nuevo)
+        else:
+            preajustes.quitar("solo", id_)
+        self._cand[id_] = dict(nuevo)
+        return True
+
     def _aire_pelota(self, j, p, aj):
         """Margen de la pelota hasta el borde de lo que se ve, como la ha dejado el operario
         (en fracción del hueco; en las cartas, hasta la línea dorada en fracción de la carta)."""
@@ -648,6 +891,8 @@ class Revision(QDialog):
                                       f"{self.plantilla['nombre']}?") == QMessageBox.Yes:
             tipo = self._tipo_pre(j)
             preajustes.quitar(tipo, self.plantilla["id"])
+            if tipo == "solo":
+                self._cand[self.plantilla["id"]] = {}
             # y el margen de la pelota de ese mismo tipo de foto (el del otro no se toca)
             preajustes.quitar(preajustes.TIPO_PELOTA[tipo == "grupo"], self.plantilla["id"])
             self.pintar()
@@ -699,8 +944,10 @@ class Revision(QDialog):
             self._vista_cache = {clave: (im, f, puntos, giro)}   # solo la de ahora
             guardado = self._vista_cache[clave]
         im, f, puntos, giro = guardado
-        zona = encuadre.zona(p)        # (los preajustes pueden cambiar: se lee cada vez, es rápido)
-        self.lbl_giro.setText(f"Giro: {giro:+.1f}°".replace(".", ","))
+        zona = self._zona(p, j)        # (con el preajuste que se está colocando, si es el caso)
+        # (en el controlador de preajustes el giro es solo de esta foto: se dice para no confundir)
+        self.lbl_giro.setText((f"Giro de esta foto: {giro:+.1f}°" if self.modo_pre else
+                               f"Giro: {giro:+.1f}°").replace(".", ","))
         primer_plano = revision.es_primer_plano(p) and bool(j.giro_auto)
         self.b_auto.blockSignals(True)
         self.b_auto.setVisible(primer_plano)
@@ -715,7 +962,7 @@ class Revision(QDialog):
         self.b_piel.setText(f"Quitar {'el grano o rojez' if n == 1 else f'los {n} granos o rojeces'} de esta foto")
         self.b_piel.blockSignals(False)
         self.lbl_avisos.setText("\n".join("⚠ " + a.texto for a in self.avisos_de(j)))
-        caja = encuadre.calcular(puntos, ar, enc, self.t.ajustes.get(p["id"], {}).get(j.id), zona)
+        caja = encuadre.calcular(puntos, ar, enc, self._aj(p, j), zona)
         caja = encuadre.Caja(caja.x0 * f, caja.y0 * f, caja.x1 * f, caja.y1 * f)
         alto = 600
         vista = encuadre.recortar(im, caja, (int(alto * ar), alto))
@@ -741,6 +988,7 @@ class Revision(QDialog):
         # el arrastre se mide en fracciones de lo que se ve (el hueco entero)
         self._tam_arrastre = vista.size
         self.vista.setPixmap(a_pixmap(vista))
+        self._pintar_estado(j, p)
 
     def pintar_carta(self, j, p):
         """Cartas: el jugador recortado en la caja de la foto de la carta, como saldrá."""
@@ -778,15 +1026,22 @@ class Revision(QDialog):
                      centro=(col["centro"] - x0) * red, pelo=(col["pelo"] - y0) * red)
         med_v = dict(med, s=med["s"] * red / f, mid=med["mid"] * f, top=med["top"] * f)
         # (lo mismo que al generar: en básquet el retoque nunca deja la pelota cortada)
+        self._med_carta[j.id] = med
         vista = carta_auto.colocar(im, med_v, col_v,
-                                   cartas.ajuste_final(p, j, med, self.t.ajustes.get(p["id"], {}).get(j.id),
-                                                       self.t.carta))
-        self._tam_arrastre = vista.size
+                                   cartas.ajuste_final(p, j, med, self._aj(p, j), self.t.carta,
+                                                       pre=self._pre_carta(p, j)))
         fondo = self._fondo_carta(p, col, red, vista.size)
         fondo.alpha_composite(vista)
         if self.b_guias.isChecked():
             fondo = self._guias_carta(fondo, p, col, red, j)
+        # que se vea entera aunque la ventana sea baja (el arrastre va en lo que se ve)
+        caben = (max(self.vista.width() - 6, 200), max(self.vista.height() - 6, 200))
+        if fondo.width > caben[0] or fondo.height > caben[1]:
+            fondo = fondo.copy()
+            fondo.thumbnail(caben)
+        self._tam_arrastre = fondo.size
         self.vista.setPixmap(a_pixmap(fondo))
+        self._pintar_estado(j, p)
 
     def _guias_carta(self, im, p, col, red, j):
         """Guías de la carta: el pelo (rosa) y, en básquet, el centro de la pelota (naranja); la
@@ -871,6 +1126,7 @@ class Revision(QDialog):
             t = e.type()
             if t == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
                 self._arrastre = e.position()
+                self._punto_deshacer()
                 self.vista.setCursor(Qt.ClosedHandCursor)
                 return True
             if t == QEvent.MouseMove and self._arrastre is not None:
@@ -890,6 +1146,17 @@ class Revision(QDialog):
         return super().eventFilter(obj, e)
 
     def done(self, r):
+        pend = self._pendientes() if self.modo_pre else []
+        if pend:
+            nombres = ", ".join(p["nombre"] for p in self.plantillas if p["id"] in pend)
+            q = QMessageBox.question(self, "Preajustes sin guardar",
+                                     f"Has cambiado el preajuste de {nombres} y no lo has guardado. ¿Guardarlo?",
+                                     QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+            if q == QMessageBox.Cancel:
+                return
+            if q == QMessageBox.Save:
+                for id_ in pend:
+                    self._guardar_cand(id_, preguntar=False)
         self._cerrada = True             # la precarga en segundo plano se para
         # los encuadres hechos a mano quedan como ejemplos para afinar el automático
         try:
@@ -900,11 +1167,16 @@ class Revision(QDialog):
         super().done(r)
 
     def keyPressEvent(self, e):
-        teclas = {Qt.Key_Up: (0, 0.01, 1), Qt.Key_Down: (0, -0.01, 1), Qt.Key_Left: (0.01, 0, 1),
-                  Qt.Key_Right: (-0.01, 0, 1), Qt.Key_Plus: (0, 0, 1.03), Qt.Key_Minus: (0, 0, 1 / 1.03)}
-        if e.key() in (Qt.Key_BracketLeft, Qt.Key_BracketRight):
+        # las flechas mueven al jugador hacia donde apuntan (como los botones y el arrastre)
+        teclas = {Qt.Key_Up: (0, -0.01, 1), Qt.Key_Down: (0, 0.01, 1), Qt.Key_Left: (-0.01, 0, 1),
+                  Qt.Key_Right: (0.01, 0, 1), Qt.Key_Plus: (0, 0, 1.03), Qt.Key_Minus: (0, 0, 1 / 1.03)}
+        if e.key() == Qt.Key_Z and e.modifiers() & (Qt.ControlModifier | Qt.MetaModifier):
+            self.deshacer()
+        elif e.key() in (Qt.Key_BracketLeft, Qt.Key_BracketRight):
             self.girar(0.5 if e.key() == Qt.Key_BracketLeft else -0.5)
         elif e.key() in teclas:
+            if not e.isAutoRepeat():
+                self._punto_deshacer()
             self.mover(*teclas[e.key()])
         else:
             super().keyPressEvent(e)
@@ -912,6 +1184,7 @@ class Revision(QDialog):
     def wheelEvent(self, e):
         # cada «clic» de la rueda (120); los ratones y paneles finos mandan trozos más pequeños
         pasos = e.angleDelta().y() / 120 or (1 if e.angleDelta().y() > 0 else -1)
+        self._punto_deshacer()
         self.mover(0, 0, 1.03 ** pasos)
 
 

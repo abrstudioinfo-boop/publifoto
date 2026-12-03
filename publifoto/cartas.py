@@ -319,14 +319,18 @@ def _componer_capas(p, clave, t, jugador, k, alfa):
     return Image.fromarray(np.clip(carta + .5, 0, 255).astype(np.uint8)), capas
 
 
-def ajuste_carta(jugador, ajuste):
+_LEER = object()      # el preajuste guardado (y no uno que se está probando en el controlador)
+
+
+def ajuste_carta(jugador, ajuste, pre=_LEER):
     """El retoque de la foto encima del preajuste de las cartas (preajustes.py): el de los
-    jugadores solos o, en las fotos de dos o más, la altura del preajuste de grupos."""
+    jugadores solos o, en las fotos de dos o más, la altura del preajuste de grupos.
+    pre: el preajuste de los solos que se está colocando en el controlador (sin guardar)."""
     from . import deporte, preajustes
     if getattr(jugador.puntos, "grupo", None):
         dy = preajustes.grupo("cartas").get("dy")
         return preajustes.componer({"dy": dy}, ajuste) if dy else ajuste
-    pre = preajustes.solo("cartas")
+    pre = preajustes.solo("cartas") if pre is _LEER else (pre or None)
     if pre and not deporte.es_futbol():
         # básquet: el preajuste acerca, aleja o sube, pero nunca descentra (como encuadre.calcular)
         pre = {k: v for k, v in pre.items() if k != "dx"}
@@ -345,7 +349,25 @@ def ventana_jugador(p, t, col):
     return v
 
 
-def ajuste_final(p, jugador, med, ajuste, clave=None, t=None, tam=None):
+_sitios = {}
+
+
+def _sitio(t, col, aire):
+    """carta_auto._sitio_carta de esta carta, guardado: dilatar y erosionar la carta entera
+    tarda; el controlador lo pide en cada movimiento (arrastrar iba a tirones)."""
+    from . import carta_auto
+    k = (id(t["mascara"]), id(t["encima"]), tuple(col["caja"]), col["corte"], aire)
+    hay = _sitios.get(k)
+    # (se guardan también las imágenes: si se borraran, otra podría tener el mismo id)
+    if hay is None or hay[0] is not t["mascara"] or hay[1] is not t["encima"]:
+        if len(_sitios) > 8:
+            _sitios.clear()
+        hay = _sitios[k] = (t["mascara"], t["encima"],
+                            carta_auto._sitio_carta(col, t["encima"][..., 3] / 255, ventana_jugador(None, t, col), aire))
+    return hay[2]
+
+
+def ajuste_final(p, jugador, med, ajuste, clave=None, t=None, tam=None, pre=_LEER):
     """El retoque que se aplica de verdad a la carta (preajuste + a mano). Básquet, jugador solo
     con pelota: nunca deja la pelota cortada (el usuario, 03-12-2026: «las cartas había jugadores
     cortados, eso nunca, el balón cortado»). La jerarquía: la pelota entera (dentro de la ventana,
@@ -353,7 +375,7 @@ def ajuste_final(p, jugador, med, ajuste, clave=None, t=None, tam=None):
     retoque la cortaría, se suaviza hacia la colocación del programa (que la deja entera) y, si ni
     así, se aleja. med: la colocación (colocacion()); tam: (ancho, alto) del recorte."""
     from . import carta_auto, preajustes
-    aj = dict(ajuste_carta(jugador, ajuste) or {})
+    aj = dict(ajuste_carta(jugador, ajuste, pre) or {})
     col = p.get("colocacion", carta_auto.COLOCACION)
     if not col.get("pelota_al_corte") or getattr(jugador.puntos, "grupo", None):
         return aj
@@ -365,7 +387,7 @@ def ajuste_final(p, jugador, med, ajuste, clave=None, t=None, tam=None):
     t = t or _plantilla_px(p, clave)
     Wc = t["mascara"].shape[1]
     aire = int((preajustes.pelota("cartas") or AIRE_PELOTA_CARTA) * Wc)
-    tapa, dentro = carta_auto._sitio_carta(col, t["encima"][..., 3] / 255, ventana_jugador(p, t, col), aire)
+    tapa, dentro = _sitio(t, col, aire)
     X, Y = carta_auto._borde_pelotas(bolas)
     bx0, by0, bx1, by1 = col["caja"]
     corte = MARGEN_CORTE_PELOTA * Wc
