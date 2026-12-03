@@ -190,7 +190,7 @@ def _toca_escudo(p, caja, zona, cuerpo=True):
 
 
 # cuánto se puede acercar (<1) o alejar (>1) al niño desde su tamaño para cumplir lo de abajo
-ZOOMS_CENTRADO = sorted({round(1.0 + k * 0.01, 2) for k in range(-25, 41)}, key=lambda z: (abs(z - 1), z))
+ZOOMS_CENTRADO = sorted({round(1.0 + k * 0.01, 2) for k in range(-25, 61)}, key=lambda z: (abs(z - 1), z))
 
 
 def _centrado(p, caja, aspecto, zona):
@@ -237,6 +237,14 @@ def _centrado(p, caja, aspecto, zona):
 
 LADO_SIN_NADIE = 0.08     # (con 0,04 no cabía _U1A4296 de Escoleta centrado y sin escudo en la pelota)
 
+# básquet: cuánto tira la pelota del centro (0: solo el jugador; 1: jugador y pelota juntos). El
+# mismo en todos los productos (cartas._centrar_figura), para que todo vaya a una. 0 (el usuario,
+# 03-12-2026: «no cortes el balón para centrarlos ... respetando el centro del jugador y la
+# visibilidad de la pelota»): el jugador centrado y, si la pelota no cabe, se aleja (jerarquía:
+# pelota entera, después el centro del jugador, después el tamaño). Medido en Premini, Escoleta y
+# Junior: el cuerpo en 0,49-0,50 del hueco, la pelota con el mismo margen y un 4-8 % más pequeños
+PESO_FIGURA = 0.0
+
 
 def _fondo_a_los_lados(p):
     """Cuánto fondo (px) hay entre el borde izquierdo / derecho de la foto y lo más cercano del
@@ -258,13 +266,19 @@ def calcular(p, aspecto, enc, ajuste=None, zona=None):
     """p: Puntos del análisis; aspecto: ancho/alto del hueco.
     ajuste: correcciones manuales {'dy','dx','zoom'} en fracción del hueco.
     zona: lo que se ve del hueco (zona()), para las fotos de dos."""
+    manual = bool(ajuste)                 # retocado a mano en el controlador (no el preajuste)
     if getattr(p, "grupo", None):
         if zona and zona.get("margen_grupo") is not None:
             # el pelo más alto a la altura del preajuste de grupos
             enc = Encuadre(zona["margen_grupo"], enc.alto_rel, enc.centro, enc.referencia)
     elif zona and zona.get("preajuste_solo"):
         from .preajustes import componer
-        ajuste = componer(zona["preajuste_solo"], ajuste)
+        pre = dict(zona["preajuste_solo"])
+        if _es_basquet():
+            # básquet: el preajuste puede acercar, alejar o subir, pero nunca descentrar (el
+            # usuario, 03-12-2026: «respetando el centro del jugador»)
+            pre.pop("dx", None)
+        ajuste = componer(pre, ajuste)
     ajuste = ajuste or {}
     hc = p.alto_cabeza * p.alto
     alto = enc.alto_rel * hc
@@ -281,21 +295,25 @@ def calcular(p, aspecto, enc, ajuste=None, zona=None):
         ref = p.cara_x if enc.referencia == "cara" else (p.cara_x + p.cuerpo_x) / 2
         cx = ref * p.ancho + enc.centro * ancho
         if _es_basquet():
-            # básquet: centrado lo que se VE del jugador junto con su pelota (el usuario: «que se
-            # vean centradas las jugadoras y jugadores»); con la pelota a un lado, centrar solo
-            # cara y tronco dejaba el conjunto descompensado
+            # básquet: el centro del JUGADOR manda y la pelota lo compensa a medias (el usuario,
+            # 03-12-2026: «sinergia y jerarquía, respetando el centro del jugador y la
+            # visibilidad de la pelota»). Con el conjunto entero (cuerpo y pelota) una pelota a un
+            # lado descentraba al niño; con solo cara y tronco, el conjunto quedaba descompensado.
+            # Lo mismo que en las cartas (cartas._centrar_figura)
             arriba_px = p.cabeza * p.alto
             fig = _centro_figura(p, arriba_px, arriba_px + (1 - enc.margen) * alto)
             if fig is not None:
-                cx = fig + enc.centro * ancho
+                cx = (ref * p.ancho) * (1 - PESO_FIGURA) + fig * PESO_FIGURA + enc.centro * ancho
     y0 = p.cabeza * p.alto - enc.margen * alto
     cx -= ajuste.get("dx", 0.0) * ancho
     y0 -= ajuste.get("dy", 0.0) * alto
-    centrar = (not ajuste and not getattr(p, "grupo", None) and not (zona or {}).get("r")
-               and _es_basquet())
+    solo_basquet = not getattr(p, "grupo", None) and _es_basquet()
+    # (con un preajuste también: solo un retoque a mano de ese jugador se respeta tal cual)
+    centrar = solo_basquet and not manual and not (zona or {}).get("r")
     if getattr(p, "pelotas", None):
-        # básquet: el jugador solo no se mueve de lado para que quepa la pelota (siempre centrado)
-        caja = _con_pelotas(p, cx, y0, alto, aspecto, zona, desplazar=not centrar)
+        # básquet: el jugador solo NUNCA se mueve de lado para que quepa la pelota: se aleja
+        # (jerarquía: pelota entera, después centrado, después tamaño). También en los imanes
+        caja = _con_pelotas(p, cx, y0, alto, aspecto, zona, desplazar=not solo_basquet)
     else:
         caja = Caja(cx - ancho / 2, y0, cx + ancho / 2, y0 + alto)
     if centrar:

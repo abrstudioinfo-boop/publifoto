@@ -285,7 +285,10 @@ def generar(trabajo, progreso=print):
     for j in trabajo.jugadores:
         j.retocar = trabajo.retocar_piel
     productos.limpiar_cache()
-    if "cartas" in trabajo.productos:
+    if "cartas" in trabajo.productos or (trabajo.deporte == "basquet" and productos.disponible("cartas")):
+        # básquet: aunque no se hagan cartas, su recorte da el tamaño de verdad de la pelota (el
+        # detector se queda corto y la pelota salía cortada en el 15x20). Normalmente ya está
+        # hecho en segundo plano al cargar el equipo
         _recortar_cartas(trabajo, progreso)
     n = hilos_disponibles()
     with ThreadPoolExecutor(max_workers=n, thread_name_prefix="foto") as fotos, \
@@ -352,6 +355,32 @@ def _tamano_cartas_equipo(trabajo, jug):
         cabezas.sort()
         n = len(cabezas)
         cartas.CABEZA_EQUIPO = cabezas[n // 2] if n % 2 else (cabezas[n // 2 - 1] + cabezas[n // 2]) / 2
+
+
+def afinar_pelotas(trabajo):
+    """Básquet, para el controlador (antes de generar): la pelota de cada jugador sacada de su
+    recorte de la carta si ya está hecho (en segundo plano), como hará generar; así lo que se ve
+    es lo que saldrá. Cada jugador una vez por recorte. Lo que no tiene recorte se queda igual."""
+    from . import carta_auto
+    if trabajo.deporte != "basquet":
+        return
+    cambio = False
+    for j in trabajo.jugadores:
+        if j.tipo != "jugador" or j.pelotas_manual is not None or getattr(j.puntos, "grupo", None):
+            continue
+        hecho = j.carta or carta_auto.en_cache(j)
+        if not hecho or getattr(j, "_pelota_afinada", None) == hecho[0]:
+            continue
+        try:
+            j.carta = hecho
+            _pelota_del_recorte(trabajo, j)
+            j._pelota_afinada = hecho[0]
+            cambio = True
+        except Exception:
+            continue
+    if cambio:
+        productos.limpiar_cache()
+        poner_guia_pelota(trabajo)
 
 
 def _pelota_del_recorte(trabajo, j):

@@ -57,9 +57,11 @@ def info(id_):
             return f"Subida el {d['fecha']} con «{d['archivo']}»"
         if propia(id_):
             return "La del programa, con el encuadre cambiado"
+        aviso = (" (había una subida con una versión anterior del programa: no se usa; si la "
+                 "necesitas, vuelve a subirla)") if productos.basquet_anterior(id_) else ""
         if id_ in productos.PROPIAS_BASQUET:
-            return "La de básquet que viene con el programa"
-        return "Viene con el programa: la de fútbol con el escudo del club y el encuadre de básquet"
+            return "La de básquet que viene con el programa" + aviso
+        return "Viene con el programa: la de fútbol con el escudo del club y el encuadre de básquet" + aviso
     if not propia(id_) and os.path.exists(marca):
         return (ORIGINAL + " (la actualizada era de una versión anterior del programa: "
                 "vuelve a actualizarla si la necesitas)")
@@ -80,9 +82,11 @@ def guardar_encuadre(id_, enc):
     carpeta = os.path.join(productos.carpeta_plantillas_usuario(), id_)
     if not deporte.es_futbol() and not productos.disponible(id_):
         raise ValueError("Primero sube la plantilla de básquet de este producto.")
+    de_futbol = False
     if not propia(id_):
         # se copia la que se usa ahora (en básquet: la suya del programa o la de fútbol)
         origen = productos.carpeta_plantilla(id_)
+        de_futbol = os.path.normcase(origen) == os.path.normcase(os.path.join(productos.PLANTILLAS, id_))
         shutil.rmtree(carpeta, ignore_errors=True)
         shutil.copytree(origen, carpeta)
     ruta = os.path.join(carpeta, "plantilla.json")
@@ -90,8 +94,13 @@ def guardar_encuadre(id_, enc):
         p = json.load(f)
     p["encuadre"] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in enc.items()}
     p["revision"] = productos.REVISION.get(id_, 0)
+    if not deporte.es_futbol() and de_futbol:
+        # la de fútbol con otro encuadre: el escudo sigue donde va en básquet (arriba)
+        p["base_futbol"] = True
     with open(ruta, "w", encoding="utf-8") as f:
         json.dump(p, f, ensure_ascii=False, indent=2)
+    if not deporte.es_futbol():
+        productos.marcar_basquet(carpeta)
 
 
 def _resumen(p):
@@ -239,15 +248,15 @@ def _actualizar(id_, origen, progreso=print, archivo=None):
     # el jugador sale como en la plantilla de antes (después se puede cambiar)
     p["encuadre"] = vieja["encuadre"]
     from . import deporte
+    # básquet: el encuadre aprobado (el de la plantilla que se usaba: plantillas_basquet/encuadres.json),
+    # no el del jugador de ejemplo del TIFF: ese llevaba su propio centro y los niños salían
+    # descentrados (el usuario, 03-12-2026, con el Mac)
     medido = None
-    if not deporte.es_futbol() and id_ in ("15x20", "pared") and not propia(id_):
-        # básquet, la primera vez: como el jugador de ejemplo de la propia plantilla (con su pelota)
-        medido = encuadre_del_ejemplo(origenes[0])
-        if medido:
-            p["encuadre"] = medido
     p["revision"] = productos.REVISION.get(id_, 0)
     with open(os.path.join(nueva, "plantilla.json"), "w", encoding="utf-8") as f:
         json.dump(p, f, ensure_ascii=False, indent=2)
+    if not deporte.es_futbol():
+        productos.marcar_basquet(nueva)          # subida con las reglas de esta versión
     # se pone en uso y se prueba; si falla se vuelve a la de antes
     if os.path.exists(final):
         os.replace(final, anterior)

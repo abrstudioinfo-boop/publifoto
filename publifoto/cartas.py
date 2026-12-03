@@ -203,6 +203,37 @@ def fondo_club(p, clave=None, marca=None):
     return _cache_club[id_]
 
 
+def capa_ventana(p, clave, t):
+    """La capa «Ventana» del TIFF: la carta de detrás solo donde se ve la foto (su máscara). El
+    jugador y su sombra van encima recortados por ella (máscara de recorte de Photoshop): el
+    jugador va entero en su capa, sin cortar, y al moverlo la ventana se queda en su sitio (el
+    usuario, 03-12-2026: «que no corte al jugador, que lo ponga por debajo para poder ajustarlo
+    una vez generado en el TIFF»). Se ve igual que la capa Fondo de debajo."""
+    c, _ = _variante(p, clave)
+    id_ = ("ventana", c, os.path.getmtime(os.path.join(c, p["fondo"])))
+    if id_ not in _cache_club:
+        m = t["mascara"]
+        ys, xs = np.nonzero(m > 0.002)
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        fondo = t["cmyk"]["fondo_img"] if t.get("cmyk") else \
+            Image.fromarray(np.clip(t["fondo"] + .5, 0, 255).astype(np.uint8))
+        _cache_club[id_] = ("Ventana", fondo.crop((int(x0), int(y0), int(x1), int(y1))),
+                            Image.fromarray(np.clip(m[y0:y1, x0:x1] * 255 + .5, 0, 255).astype(np.uint8), "L"),
+                            int(x0), int(y0))
+    return _cache_club[id_]
+
+
+def _capa_entera(k, convertir):
+    """El jugador entero (sin la ventana) para su capa: (imagen, alfa L, x, y) o None.
+    convertir: de los píxeles RGB (HxWx3 float) a la imagen de la capa."""
+    ys, xs = np.nonzero(k[:, :, 3] > 0.5)
+    if not len(ys):
+        return None
+    sl = (slice(ys.min(), ys.max() + 1), slice(xs.min(), xs.max() + 1))
+    return (convertir(k[sl][:, :, :3]), Image.fromarray(np.clip(k[sl][:, :, 3] + .5, 0, 255).astype(np.uint8), "L"),
+            int(xs.min()), int(ys.min()))
+
+
 def _componer_cmyk(p, clave, t, jugador, k, alfa):
     """Plantilla en CMYK (2027): la carta con las tintas de la plantilla; en la zona del jugador,
     la carta de detrás con su sombra y el jugador (pasados a FOGRA39 y con los ajustes de la
@@ -212,7 +243,7 @@ def _componer_cmyk(p, clave, t, jugador, k, alfa):
     aj = tc["ajustes"]
     fondo_club(p, clave)
     carta = tc["completa"].copy()
-    capas = [("Fondo", tc["fondo_img"], None, 0, 0)]
+    capas = [("Fondo", tc["fondo_img"], None, 0, 0), capa_ventana(p, clave, t)]
     ys, xs = np.nonzero(alfa > 0.002)
     if len(ys):
         s = t["sombra"]
@@ -223,6 +254,8 @@ def _componer_cmyk(p, clave, t, jugador, k, alfa):
         a = alfa[sl]
         jug = k[sl][:, :, :3]
         f = _sombra(a, s) if s else np.ones_like(a)
+        if s:     # la sombra, como el jugador, solo en la ventana (en el TIFF la recorta ella)
+            f = 1 - (1 - f) * t["mascara"][sl]
         comp = jug * a[..., None] + t["fondo"][sl] * f[..., None] * (1 - a[..., None])
         en_cmyk = np.asarray(color.a_cmyk(Image.fromarray(np.clip(comp + .5, 0, 255).astype(np.uint8))), np.float32)
         nuevo = ajustar_cmyk(en_cmyk / 255, aj) * 255
@@ -234,11 +267,15 @@ def _componer_cmyk(p, clave, t, jugador, k, alfa):
         alto, ancho = a.shape
         if s:
             capas.append(("Sombra", Image.new("CMYK", (ancho, alto), _negro_cmyk()),
-                          Image.fromarray(np.clip((1 - f) * 255 + .5, 0, 255).astype(np.uint8), "L"), int(x0), int(y0)))
-        jug_cmyk = np.asarray(color.a_cmyk(Image.fromarray(np.clip(jug + .5, 0, 255).astype(np.uint8))), np.float32)
-        jug_cmyk = ajustar_cmyk(jug_cmyk / 255, aj) * 255
-        capas.append((jugador.nombre, Image.fromarray(np.clip(jug_cmyk + .5, 0, 255).astype(np.uint8), "CMYK"),
-                      Image.fromarray(np.clip(a * 255 + .5, 0, 255).astype(np.uint8), "L"), int(x0), int(y0)))
+                          Image.fromarray(np.clip((1 - f) * 255 + .5, 0, 255).astype(np.uint8), "L"), int(x0), int(y0),
+                          True))
+
+        def a_cmyk(rgb):
+            c = np.asarray(color.a_cmyk(Image.fromarray(np.clip(rgb + .5, 0, 255).astype(np.uint8))), np.float32)
+            return Image.fromarray(np.clip(ajustar_cmyk(c / 255, aj) * 255 + .5, 0, 255).astype(np.uint8), "CMYK")
+        entero = _capa_entera(k, a_cmyk)
+        if entero:
+            capas.append((jugador.nombre,) + entero + (True,))
     capas.append(("Corte y textos", tc["encima_img"], tc["encima_alfa"], 0, 0))
     return Image.fromarray(np.clip(carta + .5, 0, 255).astype(np.uint8), "CMYK"), capas
 
@@ -250,7 +287,7 @@ def _componer_capas(p, clave, t, jugador, k, alfa):
         return _componer_cmyk(p, clave, t, jugador, k, alfa)
     W, H = p["lienzo"]
     completa, capas = fondo_club(p, clave)
-    capas = list(capas)
+    capas = list(capas) + [capa_ventana(p, clave, t)]
     carta = completa.copy()
     ys, xs = np.nonzero(alfa > 0.002)
     if len(ys):
@@ -263,18 +300,20 @@ def _componer_capas(p, clave, t, jugador, k, alfa):
         jug = k[sl][:, :, :3] if t["lut"] is None else aplicar_lut(k[sl][:, :, :3], t["lut"])
         z = t["fondo"][sl]
         if s:
-            f = _sombra(a, s)
+            f = 1 - (1 - _sombra(a, s)) * t["mascara"][sl]     # solo en la ventana
             z = z * f[..., None]
             # negro con esta opacidad = oscurecer lo de detrás como la sombra de Photoshop
             capas.append(("Sombra", Image.fromarray(np.dstack([np.zeros(a.shape + (3,), np.uint8),
                                                                np.clip((1 - f) * 255 + .5, 0, 255).astype(np.uint8)]),
-                                                    "RGBA"), None, int(x0), int(y0)))
+                                                    "RGBA"), None, int(x0), int(y0), True))
         z = jug * a[..., None] + z * (1 - a[..., None])
         e = t["encima"][sl]
         ea = e[:, :, 3:4] / 255
         carta[sl] = e[:, :, :3] * ea + z * (1 - ea)
-        capas.append((jugador.nombre, Image.fromarray(np.clip(np.dstack([jug, a * 255]) + .5, 0, 255).astype(np.uint8),
-                                                      "RGBA"), None, int(x0), int(y0)))
+        entero = _capa_entera(k, lambda rgb: Image.fromarray(np.clip(
+            (rgb if t["lut"] is None else aplicar_lut(rgb, t["lut"])) + .5, 0, 255).astype(np.uint8)))
+        if entero:
+            capas.append((jugador.nombre,) + entero + (True,))
     capas.append(("Corte y textos", Image.fromarray(np.clip(t["encima"] + .5, 0, 255).astype(np.uint8), "RGBA"),
                   None, 0, 0))
     return Image.fromarray(np.clip(carta + .5, 0, 255).astype(np.uint8)), capas
@@ -283,11 +322,81 @@ def _componer_capas(p, clave, t, jugador, k, alfa):
 def ajuste_carta(jugador, ajuste):
     """El retoque de la foto encima del preajuste de las cartas (preajustes.py): el de los
     jugadores solos o, en las fotos de dos o más, la altura del preajuste de grupos."""
-    from . import preajustes
+    from . import deporte, preajustes
     if getattr(jugador.puntos, "grupo", None):
         dy = preajustes.grupo("cartas").get("dy")
         return preajustes.componer({"dy": dy}, ajuste) if dy else ajuste
-    return preajustes.componer(preajustes.solo("cartas"), ajuste)
+    pre = preajustes.solo("cartas")
+    if pre and not deporte.es_futbol():
+        # básquet: el preajuste acerca, aleja o sube, pero nunca descentra (como encuadre.calcular)
+        pre = {k: v for k, v in pre.items() if k != "dx"}
+    return preajustes.componer(pre, ajuste)
+
+
+def ventana_jugador(p, t, col):
+    """Donde se ve de verdad al jugador en la carta: la ventana de la foto y, dentro, la caja en
+    la que se dibuja (carta_auto.colocar no pinta fuera de ella: una pelota alta por encima de la
+    caja salía cortada en recto aunque la ventana siguiera)."""
+    v = t["mascara"].copy()
+    x0, y0, x1, y1 = [int(round(c)) for c in col["caja"]]
+    v[:max(0, y0)] = 0
+    v[:, :max(0, x0)] = 0
+    v[:, x1:] = 0
+    return v
+
+
+def ajuste_final(p, jugador, med, ajuste, clave=None, t=None, tam=None):
+    """El retoque que se aplica de verdad a la carta (preajuste + a mano). Básquet, jugador solo
+    con pelota: nunca deja la pelota cortada (el usuario, 03-12-2026: «las cartas había jugadores
+    cortados, eso nunca, el balón cortado»). La jerarquía: la pelota entera (dentro de la ventana,
+    por encima de la línea dorada y sin textos encima), después el centro y el tamaño. Si el
+    retoque la cortaría, se suaviza hacia la colocación del programa (que la deja entera) y, si ni
+    así, se aleja. med: la colocación (colocacion()); tam: (ancho, alto) del recorte."""
+    from . import carta_auto, preajustes
+    aj = dict(ajuste_carta(jugador, ajuste) or {})
+    col = p.get("colocacion", carta_auto.COLOCACION)
+    if not col.get("pelota_al_corte") or getattr(jugador.puntos, "grupo", None):
+        return aj
+    pts = productos.puntos_y_giro(jugador, p)[0]
+    W, H = tam or (pts.ancho, pts.alto)
+    bolas = [(bx * W, by * H, br * H) for bx, by, br in (getattr(pts, "pelotas", None) or [])]
+    if not bolas:
+        return aj
+    t = t or _plantilla_px(p, clave)
+    Wc = t["mascara"].shape[1]
+    aire = int((preajustes.pelota("cartas") or AIRE_PELOTA_CARTA) * Wc)
+    tapa, dentro = carta_auto._sitio_carta(col, t["encima"][..., 3] / 255, ventana_jugador(p, t, col), aire)
+    X, Y = carta_auto._borde_pelotas(bolas)
+    bx0, by0, bx1, by1 = col["caja"]
+    corte = MARGEN_CORTE_PELOTA * Wc
+
+    def cabe(a):
+        s = med["s"] * a.get("zoom", 1.0)
+        m = dict(med, mid=med["mid"] - a.get("dx", 0.0) * (bx1 - bx0) / s,
+                 top=med["top"] - a.get("dy", 0.0) * (by1 - by0) / s)
+        return carta_auto._pelotas_caben(X, Y, s, m, col, tapa, dentro, aire, aire_corte=corte)
+
+    if cabe(aj):
+        return aj
+    # 1) cede el tamaño (lo último en la jerarquía): se aleja sin moverlo, hasta un 85 %
+    z0 = aj.get("zoom", 1.0)
+    z = z0
+    while z > max(0.6, min(z0, 1.0) * 0.85):
+        z *= 0.99
+        if cabe(dict(aj, zoom=z)):
+            return dict(aj, zoom=z)
+    # 2) si no, el retoque se suaviza hacia la colocación del programa (que la deja entera)
+    for k in range(9, -1, -1):
+        f = k / 10
+        b = {"zoom": 1 + (aj.get("zoom", 1.0) - 1) * f, "dx": aj.get("dx", 0.0) * f, "dy": aj.get("dy", 0.0) * f}
+        if cabe(b):
+            return b
+    z = 1.0
+    while z > 0.6:
+        z *= 0.99
+        if cabe({"zoom": z}):
+            return {"zoom": z}
+    return {}
 
 
 def preajuste_grupo(p, jugador, rec, ajuste, clave=None):
@@ -359,7 +468,9 @@ def colocacion(p, jugador, rec, med, clave=None, t=None):
         if col.get("pelota_al_corte"):
             med = _tamano_equipo(med, pts.alto_cabeza * H)
             med = _centrar_figura(rec, med, col, bolas)
-        med = carta_auto.ajustar_pelotas(med, bolas, col, t["encima"][..., 3] / 255, t["mascara"], aire,
+        med = carta_auto.ajustar_pelotas(med, bolas, col, t["encima"][..., 3] / 255,
+                                         ventana_jugador(p, t, col) if col.get("pelota_al_corte") else t["mascara"],
+                                         aire,
                                          aire_corte=corte if col.get("pelota_al_corte") else None,
                                          # básquet: centrados (el usuario: «centra más a los
                                          # jugadores»); si la pelota no cabe, se aleja
@@ -412,7 +523,10 @@ def _centrar_figura(rec, med, col, bolas):
     # a medio camino entre el centro del cuerpo (cabeza y tronco) y el del conjunto con la pelota:
     # con el conjunto entero, una pelota muy a un lado desplazaba demasiado al jugador (el usuario,
     # Preinfantil Femení _U1A4528: «esto se desplaza demasiado»)
-    mid = (med["mid"] + (x0 + x1) / 2) / 2
+    # (ahora el peso de encuadre.PESO_FIGURA, el mismo que en los demás productos: 0, el jugador
+    # centrado y la pelota entera alejándolo; el usuario, 03-12-2026)
+    from .encuadre import PESO_FIGURA
+    mid = med["mid"] * (1 - PESO_FIGURA) + (x0 + x1) / 2 * PESO_FIGURA
     # al centro de la foto de la carta ('centro' de la colocación es el de fútbol, 40 px a la derecha)
     centro = (col["caja"][0] + col["caja"][2]) / 2
     return dict(med, mid=mid + (col["centro"] - centro) / s)
@@ -424,7 +538,7 @@ MARGEN_CORTE_PELOTA = 0.025    # (0,012 se quedaba corto: «un poco más de espa
 AIRE_PELOTA_CARTA = 0.02
 # y de lado, como mucho esto (fracción del ancho): con el 12 % salían descentrados (el usuario,
 # «centra más a los jugadores»); sin nada, para que cupiera la pelota salían muy pequeños
-DESPLAZAR_CARTA = 0.04
+DESPLAZAR_CARTA = 0.0     # básquet: nunca de lado para que quepa la pelota; se aleja (03-12-2026)
 
 
 def guia_pelota_carta(col, aire_px):
@@ -534,7 +648,11 @@ def componer(p, jugador, ajuste=None, clave=None, marca=None):
         med = _girados[clave_giro]
     rec, med = colocacion(p, jugador, rec, med, clave, t)
     kid = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    kid.paste(carta_auto.colocar(rec, med, col, ajuste_carta(jugador, ajuste)), tuple(col["caja"][:2]))
+    # (básquet: el retoque nunca deja la pelota cortada, ajuste_final). Entero en la carta: solo
+    # lo corta la ventana de la foto, no la caja (salía cortado en recto por arriba)
+    entero, ex, ey = carta_auto.colocar_lienzo(rec, med, col, ajuste_final(p, jugador, med, ajuste, clave, t, rec.size),
+                                               (W, H))
+    kid.paste(entero, (ex, ey))
     k = np.asarray(kid, np.float32)
     alfa = k[:, :, 3] / 255 * t["mascara"]
     if p.get("formato") == "capas":
@@ -613,6 +731,7 @@ def generar(p, jugadores, equipo, ajustes, imp, edi, progreso=print, hilos=None,
                                     p.get("pdf_copias") or {"jugador": 1})
         if editable:
             tif.añadir(*fondo_club(p, clave)[1][0])
+            tif.añadir(*capa_ventana(p, clave, _plantilla_px(p, clave)))
 
     def una(j):
         if not getattr(j, "carta", None):
@@ -629,7 +748,7 @@ def generar(p, jugadores, equipo, ajustes, imp, edi, progreso=print, hilos=None,
                 if capa is not None:
                     for i in de_jugadores:
                         tif.ver(i, False)             # se ve solo el último
-                    tif.añadir(j.nombre, *capa)
+                    tif.añadir(j.nombre, *capa, recorte=True)     # recortado por la ventana
                     de_jugadores.append(len(tif.capas) - 1)
             else:
                 tif.añadir(j.nombre, carta_cmyk, None, 0, 0)
@@ -651,7 +770,7 @@ def generar(p, jugadores, equipo, ajustes, imp, edi, progreso=print, hilos=None,
 def _jugador_con_sombra(capas):
     """Las capas de un jugador (su sombra debajo y él encima) en una sola, para que en el
     TIFF con todos se mueva con su sombra. Devuelve (RGBA, None, x, y)."""
-    capas = [c for c in capas if c[1] is not None]
+    capas = [c[:5] for c in capas if c[1] is not None]
     if not capas:
         return None
     x0 = min(c[3] for c in capas)
@@ -696,6 +815,6 @@ def _una(p, j, equipo, ajustes, imp, edi, clave=None, marca=None, suelta=True):
     hechos = [productos.guardar_raster(carta_cmyk, os.path.join(imp, nombre), "tif")] if suelta else []
     if p.get("editable"):          # sin «editable»: solo el TIFF y el PDF con todas
         hechos.append(productos.guardar_psd(capas, tuple(p["lienzo"]), "CMYK", os.path.join(edi, nombre), carta_cmyk))
-    # formato «capas»: [Fondo, Sombra, jugador, Corte y textos]; lo del medio es del jugador
-    capa = _jugador_con_sombra(capas[1:-1]) if p.get("formato") == "capas" else None
+    # formato «capas»: [Fondo, Ventana, Sombra, jugador, Corte y textos]; lo del medio es del jugador
+    capa = _jugador_con_sombra(capas[2:-1]) if p.get("formato") == "capas" else None
     return hechos, carta_cmyk, capa

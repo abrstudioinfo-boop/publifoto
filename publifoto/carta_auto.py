@@ -305,6 +305,31 @@ def colocar(rgba, med, col=None, ajuste=None):
     return rgba.convert('RGBa').transform((bw, bh), Image.EXTENT, rect, Image.BICUBIC).convert('RGBA')
 
 
+def colocar_lienzo(rgba, med, col, ajuste, tam):
+    """Lo mismo que colocar() pero sin cortar en la caja: el jugador entero en la carta
+    (tam = el lienzo). Devuelve (RGBA del jugador, x, y) en px de la carta. Así no sale cortado
+    en recto por arriba (la ventana de la foto sube por encima de la caja) y en el TIFF va
+    entero, debajo de la ventana, para poder moverlo después (el usuario, 03-12-2026)."""
+    col = col or COLOCACION
+    ajuste = ajuste or {}
+    bx0, by0, bx1, by1 = col["caja"]
+    bw, bh = bx1 - bx0, by1 - by0
+    s = med["s"] * ajuste.get("zoom", 1.0)
+    x0 = med["mid"] - (col["centro"] - bx0) / s - ajuste.get("dx", 0.0) * bw / s
+    y0 = med["top"] - (col["pelo"] - by0) / s - ajuste.get("dy", 0.0) * bh / s
+    caja = rgba.getchannel("A").getbbox() or (0, 0, rgba.width, rgba.height)
+    # lo que ocupa en la carta (px de la carta: X = bx0 + (x - x0) * s), dentro del lienzo
+    X0 = max(0, int(bx0 + (caja[0] - x0) * s) - 2)
+    Y0 = max(0, int(by0 + (caja[1] - y0) * s) - 2)
+    X1 = min(tam[0], int(bx0 + (caja[2] - x0) * s) + 3)
+    Y1 = min(tam[1], int(by0 + (caja[3] - y0) * s) + 3)
+    if X1 <= X0 or Y1 <= Y0:
+        return Image.new("RGBA", (1, 1), (0, 0, 0, 0)), 0, 0
+    rect = (x0 + (X0 - bx0) / s, y0 + (Y0 - by0) / s, x0 + (X1 - bx0) / s, y0 + (Y1 - by0) / s)
+    im = rgba.convert('RGBa').transform((X1 - X0, Y1 - Y0), Image.EXTENT, rect, Image.BICUBIC).convert('RGBA')
+    return im, X0, Y0
+
+
 # --- recorte -------------------------------------------------------------------
 
 MODELO_RETRATO = "birefnet-portrait.onnx"

@@ -294,6 +294,10 @@ class Revision(QDialog):
         self.resize(1000, 760)
         self.t = trabajo
         self._ir_a = foto
+        try:   # básquet: la pelota de cada uno sacada de su recorte, como al generar
+            motor.afinar_pelotas(trabajo)
+        except Exception:
+            pass
         lay = QHBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(16)
@@ -773,8 +777,10 @@ class Revision(QDialog):
         col_v = dict(col, caja=[0, 0, int((x1 - x0) * red), int((y1 - y0) * red)],
                      centro=(col["centro"] - x0) * red, pelo=(col["pelo"] - y0) * red)
         med_v = dict(med, s=med["s"] * red / f, mid=med["mid"] * f, top=med["top"] * f)
+        # (lo mismo que al generar: en básquet el retoque nunca deja la pelota cortada)
         vista = carta_auto.colocar(im, med_v, col_v,
-                                   cartas.ajuste_carta(j, self.t.ajustes.get(p["id"], {}).get(j.id)))
+                                   cartas.ajuste_final(p, j, med, self.t.ajustes.get(p["id"], {}).get(j.id),
+                                                       self.t.carta))
         self._tam_arrastre = vista.size
         fondo = self._fondo_carta(p, col, red, vista.size)
         fondo.alpha_composite(vista)

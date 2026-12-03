@@ -146,14 +146,46 @@ def _al_dia(id_, propia):
     os.replace(nueva, propia)
 
 
+# Básquet: versión de las reglas. Una plantilla de básquet subida (o con el encuadre cambiado) con
+# una versión anterior del programa no se usa: se hizo cuando había que subirlas todas, con el
+# encuadre del jugador de ejemplo (descentrado), el escudo abajo y las cartas sin la regla de la
+# pelota; ahora el programa las trae aprobadas (el usuario, 03-12-2026, con el Mac: «los
+# jugadores en 15x20 no salían centrados» y «en las cartas había jugadores cortados»). Se quedan
+# en su carpeta, sin borrar; las cartas de un club nuevo se vuelven a subir y se suman.
+REVISION_BASQUET = 2
+
+
+def basquet_al_dia(carpeta):
+    try:
+        with open(os.path.join(carpeta, "basquet.json"), encoding="utf-8") as f:
+            return json.load(f).get("revision", 0) >= REVISION_BASQUET
+    except (OSError, ValueError):
+        return False
+
+
+def marcar_basquet(carpeta):
+    with open(os.path.join(carpeta, "basquet.json"), "w", encoding="utf-8") as f:
+        json.dump({"revision": REVISION_BASQUET}, f)
+
+
+def basquet_anterior(id_):
+    """¿Hay una plantilla de básquet del usuario de una versión anterior (que no se usa)?"""
+    from . import deporte
+    if deporte.es_futbol():
+        return False
+    propia = os.path.join(carpeta_plantillas_usuario(), id_)
+    return os.path.exists(os.path.join(propia, "plantilla.json")) and not basquet_al_dia(propia)
+
+
 def carpeta_plantilla(id_):
     from . import deporte
     fabrica = os.path.join(PLANTILLAS, id_)
     propia = os.path.join(carpeta_plantillas_usuario(), id_)
     if not deporte.es_futbol():
-        # básquet: la subida por el usuario si la hay; si no, la de básquet del programa (las
-        # cartas) o la de fútbol, que es la misma (con el encuadre de básquet: cargar_plantilla)
-        if os.path.exists(os.path.join(propia, "plantilla.json")):
+        # básquet: la subida por el usuario si la hay (y es de esta versión); si no, la de básquet
+        # del programa (las cartas) o la de fútbol, que es la misma (con el encuadre de básquet:
+        # cargar_plantilla)
+        if os.path.exists(os.path.join(propia, "plantilla.json")) and basquet_al_dia(propia):
             return propia
         suya = os.path.join(PLANTILLAS_BASQUET, id_)
         if os.path.exists(os.path.join(suya, "plantilla.json")):
@@ -181,10 +213,12 @@ def cargar_plantilla(id_):
     p["_carpeta"] = carpeta
     _limpiar_huecos(p)
     from . import deporte as _dep
-    if not _dep.es_futbol() and os.path.normcase(carpeta) == os.path.normcase(os.path.join(PLANTILLAS, id_)):
-        # básquet con la plantilla de fútbol: el encuadre de los jugadores de básquet
+    de_futbol = os.path.normcase(carpeta) == os.path.normcase(os.path.join(PLANTILLAS, id_))
+    if not _dep.es_futbol() and (de_futbol or p.get("base_futbol")):
+        # básquet con la plantilla de fútbol: el encuadre de los jugadores de básquet (salvo el
+        # cambiado a mano con «Encuadre…», base_futbol)
         enc = encuadre_basquet(id_)
-        if enc:
+        if enc and de_futbol:
             p["encuadre"] = dict(enc)
         # y el escudo donde va en básquet (15x20: arriba; el usuario, 01-12-2026)
         sitio = encuadre_basquet(id_ + "_escudo")
@@ -197,6 +231,10 @@ def cargar_plantilla(id_):
         # actualizadas antes de que fuera así)
         p.setdefault("un_archivo", "CARTAS {EQUIPO}")
         p.setdefault("pdf_copias", {"jugador": 1})
+        if not _dep.es_futbol() and isinstance(p.get("colocacion"), dict):
+            # básquet: cualquier carta (también una subida) con la regla de la pelota junto a la
+            # línea dorada, el mismo tamaño en el equipo y el centrado (cartas.colocacion)
+            p["colocacion"] = dict(p["colocacion"], pelota_al_corte=True)
     from . import deporte
     if id_ == "cartas" and deporte.es_futbol() and \
             os.path.normcase(carpeta) != os.path.normcase(os.path.join(PLANTILLAS, id_)):
@@ -635,7 +673,8 @@ class TIFFPorCapas:
         self.formato = P.PsdFormat.LE32BIT
         self.capas = []
 
-    def añadir(self, nombre, im, alfa, x, y, visible=True):
+    def añadir(self, nombre, im, alfa, x, y, recorte=False, visible=True):
+        """recorte: la capa va recortada por la de debajo (máscara de recorte de Photoshop)."""
         P = self.P
         if self.modo == "CMYK":
             if im.mode != "CMYK":
@@ -660,6 +699,7 @@ class TIFFPorCapas:
             rectangle=P.PsdRectangle(y, x, y + h, x + w),
             channels=[_CanalHecho(c, self.formato) for c in canales],
             mask=P.PsdLayerMask(), opacity=255, flags=P.PsdLayerFlag.PHOTOSHOP5,
+            clipping=P.PsdClippingType.NON_BASE if recorte else P.PsdClippingType.BASE,
             info=[P.PsdString(P.PsdKey.UNICODE_LAYER_NAME, nombre)]))
         self.ver(len(self.capas) - 1, visible)
 
@@ -699,9 +739,10 @@ class PSDPorCapas:
         self.modo = modo
         self.psd = PSDImage.new(modo, tam)
 
-    def añadir(self, nombre, im, alfa, x, y):
+    def añadir(self, nombre, im, alfa, x, y, recorte=False):
+        """recorte: la capa va recortada por la de debajo (máscara de recorte de Photoshop)."""
         from psd_tools.api.layers import PixelLayer
-        from psd_tools.constants import Compression
+        from psd_tools.constants import Clipping, Compression
         if self.modo == "CMYK":
             if im.mode != "CMYK":
                 a = im.getchannel("A") if im.mode == "RGBA" else alfa
@@ -710,13 +751,15 @@ class PSDPorCapas:
             arr = 255 - np.asarray(im)
             if alfa is not None:
                 arr = np.dstack([arr, np.asarray(alfa)])
-            PixelLayer.fromarray(np.ascontiguousarray(arr), self.psd, nombre, top=y, left=x,
-                                 compression=Compression.RLE)
+            capa = PixelLayer.fromarray(np.ascontiguousarray(arr), self.psd, nombre, top=y, left=x,
+                                        compression=Compression.RLE)
         else:
             if alfa is not None:
                 im = im.convert("RGB")
                 im.putalpha(alfa)
-            PixelLayer.frompil(im, self.psd, nombre, top=y, left=x, compression=Compression.RLE)
+            capa = PixelLayer.frompil(im, self.psd, nombre, top=y, left=x, compression=Compression.RLE)
+        if recorte:
+            capa._record.clipping = Clipping.NON_BASE
 
     def guardar(self, ruta, final=None):
         """final: la imagen ya compuesta (la de impresión). Si se da, es la vista previa
