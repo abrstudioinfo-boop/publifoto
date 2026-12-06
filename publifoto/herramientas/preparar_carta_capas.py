@@ -464,9 +464,19 @@ def _es_cmyk(carpeta):
     return os.path.exists(os.path.join(carpeta, "completa.tif"))
 
 
-def equipo_libre(archivo):
+def _clave_de(texto):
+    """«L'Ametlla de Mar» -> «l_ametlla_de_mar» (como las claves de las cartas subidas)."""
+    import re
+    import unicodedata
+    plano = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "_", plano).strip("_")
+
+
+def equipo_libre(archivo, por_carpeta=True):
     """Básquet (cualquier club): el equipo sale del nombre del archivo, sin lista fija.
-    «AMPOSTA BASQUET 2027.tif» -> (clave «amposta_basquet», nombre «AMPOSTA BASQUET», club, buscar)."""
+    «AMPOSTA BASQUET 2027.tif» -> (clave «amposta_basquet», nombre «AMPOSTA BASQUET», club, buscar).
+    por_carpeta: si el nombre solo tiene palabras genéricas («BONA.tif»), el club lo dice la
+    carpeta (básquet); si no (fútbol), la carta se llama como el archivo («CARTA 2»)."""
     import re
     import unicodedata
     base = os.path.splitext(os.path.basename(archivo))[0].strip()
@@ -476,7 +486,9 @@ def equipo_libre(archivo):
     limpio = " ".join(w for w in re.split(r"[\s_-]+", base) if w and not re.fullmatch(generico, w, re.I))
     # «BONA.tif», «BONA TALL.tif», «CARTA 2.tif», «CB BONA.tif»...: el nombre no dice el club; lo dice
     # la carpeta («CANTAIRES/Masculí/BONA.tif» -> «CANTAIRES MASCULÍ»)
-    if re.fullmatch(r"(c\.?\s?b\.?)?", limpio, re.I):
+    if re.fullmatch(r"(c\.?\s?b\.?)?", limpio, re.I) and not por_carpeta:
+        pass                                  # fútbol: el nombre del archivo tal cual (sin el año)
+    elif re.fullmatch(r"(c\.?\s?b\.?)?", limpio, re.I):
         partes = os.path.normpath(os.path.abspath(archivo)).split(os.sep)[:-1]
         genero = {"masculi", "masculino", "femeni", "femenino", "mixt", "mixto"}
         plano = lambda t: unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
@@ -493,9 +505,32 @@ def equipo_libre(archivo):
     nombre = re.sub(r"[_]+", " ", base).strip().upper()
     # para reconocer el escudo del club: sin las palabras que llevan todos los clubs
     # (masculí / femení sí cuentan: separan la carta masculina de la femenina del mismo club)
-    comunes = {"club", "basquet", "basket", "basketball", "bàsquet", "esportiu", "deportivo", "plantilla"}
+    comunes = {"club", "basquet", "basket", "basketball", "bàsquet", "esportiu", "deportivo", "plantilla",
+               "futbol", "escola", "escuela"}
     buscar = [w for w in re.split(r"[^a-z0-9]+", plano) if len(w) >= 3 and w not in comunes] or [clave]
     return clave, nombre, nombre, buscar
+
+
+def equipo_futbol(archivo):
+    """Fútbol: cualquier nombre de archivo. Si es de un equipo de siempre («TORTOSA2027.tif»,
+    «TORTOSA 2028.tif», «Amposta.tif»), va al sitio de ese equipo (la de Amposta es la
+    principal), también con el nombre del club («U.D. Jesús i Maria.tif»); si no, es una carta
+    nueva con el nombre del archivo, y si ya se había subido una con ese nombre, la sustituye.
+    Devuelve (clave para agrupar, (clave de la carta: None = la principal, nombre, club, buscar))."""
+    import re
+    a = equipo_de_archivo(archivo)
+    if a:
+        return a, EQUIPOS[a]
+    k, nombre, club, buscar = equipo_libre(archivo, por_carpeta=False)
+    junto = re.sub(r"[^A-Z0-9]", "", k.upper())
+    junto = ALIAS.get(junto, junto)
+    if junto in EQUIPOS:
+        return junto, EQUIPOS[junto]
+    # «C.F. Tortosa Ebre», «CF Tortosa Ebre» o «U.E. Rapitenca»: comparados sin puntos ni espacios
+    for a, v in EQUIPOS.items():
+        if k.replace("_", "") in (v[0], _clave_de(v[1]).replace("_", ""), _clave_de(v[2]).replace("_", "")):
+            return a, v
+    return k, (k, nombre, club, buscar)
 
 
 def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=None):
@@ -532,19 +567,18 @@ def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=Non
                 sobran += [(r, talladas[0]) for r in rs if r != talladas[0]]
             else:
                 rutas += rs
+    de_futbol = {}
     for r in rutas:
         if libre:
             k, nombre, club, buscar = equipo_libre(r)
         else:
-            a = equipo_de_archivo(r)
-            if a is None:
-                raise ValueError(f"No sé de qué equipo es «{os.path.basename(r)}». El archivo se tiene que "
-                                 f"llamar como el equipo: {nombres_validos()} (o …PLANTILLA2026.tif). Si es "
-                                 "de básquet, pon «CB» en el nombre (CB AMPOSTA.tif) o pasa antes a Básquet.")
-            k, (_, nombre, club, buscar) = a, EQUIPOS[a]
+            # fútbol: cualquier nombre (los equipos de siempre van a su sitio; los demás, cartas nuevas)
+            k, de_futbol_k = equipo_futbol(r)
+            de_futbol[k] = de_futbol_k
+            _, nombre, club, buscar = de_futbol_k
         if k in eqs:
-            raise ValueError(f"Hay dos archivos del mismo equipo: «{os.path.basename(eqs[k][0])}» y "
-                             f"«{os.path.basename(r)}».")
+            raise ValueError(f"Hay dos archivos para la misma carta: «{os.path.basename(eqs[k][0])}» y "
+                             f"«{os.path.basename(r)}». Cambia el nombre de uno si son cartas distintas.")
         eqs[k] = (r, nombre, club, buscar)
     if libre:
         base = (p or {}).get("clave_base")
@@ -552,7 +586,7 @@ def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=Non
             base = sorted(eqs)[0]          # la primera carta que se sube es la principal
         info = {k: (None if k == base else k,) + v[1:] for k, v in eqs.items()}
     else:
-        info = {a: EQUIPOS[a] for a in eqs}
+        info = de_futbol
     mascara0 = np.asarray(Image.open(os.path.join(carpeta, p["mascara"]))) if p else None
     claves = [v[0] for v in info.values()]
     hechas, avisos = [], [f"«{os.path.basename(r)}» no se usa: de ese club se usa «{os.path.basename(t)}»"
@@ -571,15 +605,11 @@ def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=Non
         if list(p["lienzo"]) != [d["W"], d["H"]]:
             raise ValueError(f"La carta de {nombre} mide {d['W']} x {d['H']} px y las otras "
                              f"{p['lienzo'][0]} x {p['lienzo'][1]}.")
-        principal = p.get("nombre_color", "la principal")
         if clave is None:
             otras = [k for k, v in p["variantes"].items() if k not in claves and not v.get("mascara")]
             if not np.array_equal(d["mascara"], mascara0) and otras:
-                if not libre:
-                    raise ValueError(f"El hueco del jugador de la carta de {nombre} no es el de antes: las otras "
-                                     f"cartas ({', '.join(p['variantes'][k]['nombre'] for k in otras)}) ya no "
-                                     "encajarían. Actualízalas todas a la vez.")
-                # básquet: las otras cartas se quedan con su ventana de siempre (la suya propia)
+                # las otras cartas se quedan con su ventana de siempre (la suya propia): así cualquier
+                # diseño encaja aunque su corte no coincida píxel a píxel con el de antes
                 for k in otras:
                     dv = os.path.join(carpeta, *p["variantes"][k]["carpeta"].split("/"))
                     shutil.copy(os.path.join(carpeta, p["mascara"]), os.path.join(dv, "mascara.png"))
@@ -590,12 +620,10 @@ def actualizar_equipos(rutas, carpeta, progreso=print, libre=False, anterior=Non
             p.update(nombre_color=nombre, club={"texto": club}, buscar=list(buscar))
         else:
             propia = not np.array_equal(d["mascara"], mascara0)
-            if propia and not libre:
-                raise ValueError(f"El hueco del jugador de la carta de {nombre} no es el mismo que el de la "
-                                 f"carta de {principal}: tienen que ser la misma plantilla con otro club.")
             destino = os.path.join(carpeta, "variantes", clave)
             shutil.rmtree(destino, ignore_errors=True)
-            # básquet: cada club con su diseño puede tener su propia ventana para la foto
+            # cada carta con su diseño puede tener su propia ventana para la foto (si no coincide
+            # píxel a píxel con la de la principal)
             guardar(d, destino, mascara=propia)
             p["variantes"][clave] = {"nombre": nombre, "carpeta": f"variantes/{clave}", "buscar": list(buscar),
                                      "club": {"texto": club}}

@@ -1973,10 +1973,12 @@ class Ventana(QMainWindow):
 
             def pedir(_=False, id_=id_, filtro=filtro, nombre=nombre):
                 if id_ == "cartas":
-                    # una o varias: cada TIFF va a la carta de su equipo por el nombre del archivo
+                    # una o varias, con el nombre que se quiera: cada TIFF es la carta que dice su nombre
+                    # (si ya hay una con ese nombre, se cambia; si no, se añade) y se queda en este deporte
                     ruta, _f = QFileDialog.getOpenFileNames(
-                        d, "Cartas nuevas (una o varias; el nombre dice el equipo: TORTOSA2027.tif...)" if futbol else
-                        "Cartas de básquet (una o varias; el nombre dice el club: CB AMPOSTA.tif...)", "", filtro)
+                        d, ("Cartas de fútbol" if futbol else "Cartas de básquet") +
+                        " (una o varias, con el nombre que quieras: si ya hay una carta con ese nombre, se cambia)",
+                        "", filtro)
                 else:
                     ruta, _f = QFileDialog.getOpenFileName(d, f"Archivo nuevo: {nombre}", "", filtro)
                 if ruta:

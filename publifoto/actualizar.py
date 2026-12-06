@@ -227,7 +227,10 @@ def _actualizar(id_, origen, progreso=print, archivo=None):
     for c in (nueva, anterior):
         shutil.rmtree(c, ignore_errors=True)
     # en básquet, la primera vez se toman las medidas de referencia de la de fútbol del programa
-    vieja = productos.cargar_plantilla(id_) if productos.disponible(id_) else productos.plantilla_fabrica(id_)
+    habia = productos.disponible(id_)
+    vieja = productos.cargar_plantilla(id_) if habia else productos.plantilla_fabrica(id_)
+    # las cartas que ya había en este deporte (para decir cuáles son nuevas y cuáles se cambian)
+    cartas_antes = ({None} | set(vieja.get("variantes", {}))) if habia and id_ == "cartas" else set()
     progreso("Convirtiendo la plantilla...")
     claves, avisos_prep = [None], []
     try:
@@ -295,7 +298,12 @@ def _actualizar(id_, origen, progreso=print, archivo=None):
     if id_ == "cartas":
         from .cartas import colores
         nombres = dict(colores(productos.cargar_plantilla("cartas")))
-        avisos.insert(0, "Cartas actualizadas: " + ", ".join(nombres.get(k, str(k)) for k in claves) + ".")
+        nuevas = [nombres.get(k, str(k)) for k in claves if k not in cartas_antes]
+        cambiadas = [nombres.get(k, str(k)) for k in claves if k in cartas_antes]
+        if cambiadas:
+            avisos.insert(0, "Cartas cambiadas (ya había una con ese nombre): " + ", ".join(cambiadas) + ".")
+        if nuevas:
+            avisos.insert(0, "Cartas nuevas: " + ", ".join(nuevas) + ".")
     if vieja.get("huecos") and p.get("huecos") and len(vieja["huecos"]) != len(p["huecos"]):
         avisos.append(f"Antes había {len(vieja['huecos'])} huecos y ahora {len(p['huecos'])}.")
     vista = _vista_previa(carpeta_prueba)
