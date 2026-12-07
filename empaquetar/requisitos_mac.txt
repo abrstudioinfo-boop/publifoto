@@ -5,6 +5,8 @@
 # miente): el mínimo de verdad lo marca mediapipe 0.10.14 (macOS 13.0); el resto, 13 o menos.
 # construir_mac.sh las baja solo en versiones para macOS 13 y empaquetar/macos_minimo.py
 # comprueba después todo el programa montado.
+# mediapipe 0.10.14 ya no está en PyPI: copia original en empaquetar/ruedas (ver LEEME.txt)
+--find-links ruedas
 PySide6==6.9.3                     # 6.10 y 6.11 llevan binarios para macOS 15, 6.12 para macOS 26
 onnxruntime==1.19.2                # 1.20 a 1.23 piden macOS 13.3 o 13.4
 mediapipe==0.10.14                 # macOS 13.0: el límite

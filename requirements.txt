@@ -1,3 +1,5 @@
+# mediapipe 0.10.14 ya no está en PyPI: se instala de la copia original guardada en el proyecto
+--find-links empaquetar/ruedas
 numpy==2.5.3; platform_system != "Darwin" or platform_machine != "x86_64"
 numpy==2.3.5; platform_system == "Darwin" and platform_machine == "x86_64"
 opencv-contrib-python==5.0.0.93

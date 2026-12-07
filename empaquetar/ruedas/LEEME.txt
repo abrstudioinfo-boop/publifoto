@@ -1,0 +1,19 @@
+Copias de mediapipe 0.10.14 (la versión con la que el programa está probado).
+
+Google borró de PyPI todas las versiones de mediapipe anteriores a la 0.10.18 (diciembre de
+2026) y la compilación dejó de encontrarla. Las nuevas no sirven: las 0.10.18-0.10.21 piden
+numpy < 2 y desde la 0.10.30 ya no traen mp.solutions (pose, face_mesh, face_detection), que es
+lo que usa el programa. Por eso las ruedas originales se guardan aquí y requirements.txt y
+requisitos_mac.txt las buscan en esta carpeta.
+
+Son las ruedas oficiales: su sha256 es el que publicaba PyPI (índice de pypi.org archivado en
+web.archive.org el 09-07-2025):
+
+  mediapipe-0.10.14-cp312-cp312-win_amd64.whl
+    ebb8350e860c8e00b7c84d71e15090fc3ac4cc9d4249892f85fb35011590e372
+    (copia de la caché de pip del PC donde se hizo el programa)
+  mediapipe-0.10.14-cp312-cp312-macosx_11_0_universal2.whl
+    aa2298c1886716cde6bd7ce96aba1505d67d52edaba856f6c2e1ab905de52b0d
+    (bajada de mirror.kakao.com, espejo de PyPI que aún la tenía)
+
+Comprobar:  sha256sum empaquetar/ruedas/*.whl
